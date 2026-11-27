@@ -178,6 +178,7 @@ v2 把"查状态、并行观察、模块动作、验证、烧录、取证"收敛
 | `wb simcon lease/build/step/verify/frames/store/close` | simcon 域全判据：mapping_id 显式、afn/fn 记法本地校验、build 预检先行、lease 闸门、两种 pass（matched/send_only）区分、240s 拆窗提示、僵尸会话 close 兜底——命令选型与输出判读见 `wb-simcon` |
 | `wb session send/log/identify` | 串口域：发命令按游标增量读回显（业务日志流不算回显）、日志尾部/grep 过滤、板身份识别（version/fcversion 不重启，v2/v7 分支代理判据）——判读见 `wb-serial` |
 | `wb listener index/indexes/frames/trace/stop` | 侦听台域：任意路径建索引+可索引性判定（网关入口/互斥 409 固化）、帧分页游标、断跳追踪（operation 信封轮询）——判读见 `wb-listener` |
+| `wb simeter status/hex/data/config/clock/oad/open/close` | 模拟电表域：无串口喂帧三判定（非本表地址/CS 错/无此DI）、改表态自动备份回读、OAD 三层视图与回落——判读见 `wb-simeter` |
 
 - 环境变量：`WORKBENCH_BASE`（默认 8790）、`WORKBENCH_AI_ADMIN_KEY`、`WORKBENCH_AI_TOKEN`、`WORKBENCH_ROOT`（解析序同 §1.1）。
 - 退出码：0 成功；1 判定不过/任务失败；2 用法错误；3 连不上/缺配置（提示指向对应节）。

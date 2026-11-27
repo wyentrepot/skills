@@ -53,6 +53,8 @@ LISTENER_OPEN_BODIES = []
 class MockWorkbench(BaseHTTPRequestHandler):
     _ls_state = {"state": "idle", "index_id": None, "frame_count": 0, "line_count": 0,
                  "text_count": 0, "untimed_count": 0, "progress": 0.0}
+    _simeter_data = {}
+    _simeter_oad = {}
 
     def log_message(self, *a):  # 静默
         pass
@@ -184,6 +186,20 @@ class MockWorkbench(BaseHTTPRequestHandler):
                                         "rounds": [{"cluster": "10:00:01", "flows": [
                                             {"key": "066110000066", "chain": "sent→acked→responded"}],
                                             "meter_table": {"ok": ["1", "2"], "denied": ["3"], "missing": ["4", "5"]}}]}}})
+        # ---- simeter ----
+        if self.path.startswith("/api/simeter/status"):
+            return self._json(200, {"brain": {"addr": "123456789012", "version": "2007",
+                                              "baudrate": 2400, "parity": "E",
+                                              "rx_count": 5, "tx_count": 3},
+                                    "serial": None, "session": None})
+        if self.path.startswith("/api/simeter/data") and self.command == "GET":
+            return self._json(200, {"addr": "123456789012",
+                                    "registers": dict(MockWorkbench._simeter_data)})
+        if self.path.startswith("/api/simeter/oad") and self.command == "GET":
+            rt = MockWorkbench._simeter_oad
+            return self._json(200, {"file_path": None, "file_error": None, "file": {},
+                                    "runtime": dict(rt), "effective": dict(rt)})
+
         if self.path.startswith("/api/ai/v1/operations/op-tr1"):
             return self._json(200, {"state": "succeeded", "result": {"report": {
                 "trace_id": "tr-1", "summary": {"rounds": 3, "meters": 5, "full_chain": 2,
@@ -309,6 +325,34 @@ class MockWorkbench(BaseHTTPRequestHandler):
             if "fail" in json.dumps(task.get("steps", []), ensure_ascii=False):
                 return self._json(202, {"job_state": "running", "job_id": "sim-vr-fail"})
             return self._json(202, {"job_state": "running", "job_id": "sim-vr-run"})
+        if self.path.startswith("/api/simeter/handle_hex"):
+            h = body.get("hex", "")
+            addr = h[2:14]
+            if addr != "123456789012":
+                return self._json(200, {"reply_hex": None, "reply_wire_hex": None, "note": {
+                    "rx_hex": h, "ctrl": "11", "addr": addr,
+                    "func": "非本表地址，不应答", "mine": False}})
+            # CS 校验（从第一个 68 起到 CS 前）
+            raw = bytes.fromhex(h)
+            cs = sum(raw[:-2]) % 256
+            if cs != raw[-2]:
+                return self._json(200, {"reply_hex": None, "reply_wire_hex": None, "note": {
+                    "rx_hex": h, "error": "CS 校验失败，从站丢弃"}})
+            return self._json(200, {"reply_hex": "6812345678901268910833333433896745335416",
+                                    "reply_wire_hex": "6812345678901268910833333433896745335416",
+                                    "note": {"rx_hex": h, "ctrl": "11", "addr": addr,
+                                             "di": "00010000", "func": "读数据", "value": "001234.56"}})
+        if self.path.startswith("/api/simeter/data") and self.command == "POST":
+            MockWorkbench._simeter_data[body["di"]] = {
+                "value": body["value"], "scale": body.get("scale"), "length": body.get("length")}
+            return self._json(200, {"saved": True})
+        if self.path.startswith("/api/simeter/oad") and self.command == "POST":
+            if body.get("reset"):
+                MockWorkbench._simeter_oad = {}
+            else:
+                for e in body.get("entries") or []:
+                    MockWorkbench._simeter_oad[e["oad"]] = e
+            return self._json(200, {"saved": True})
         if self.path.startswith("/api/ai/v1/simcon/close"):
             return self._json(200, {"closed": True})
         if self.path.startswith("/api/ai/v1/listener/traces"):
@@ -513,6 +557,83 @@ class TestWb(unittest.TestCase):
         p = subprocess.run([sys.executable, WB, "health"], capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertIn("工作台不在线", p.stderr)
+
+
+class TestSimeter(unittest.TestCase):
+    """wb-simeter 域：handle_hex 三判定（应答/非本表/CS 错）、data set 三步链、OAD 三层视图。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockWorkbench)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        MockWorkbench._simeter_data = {"00010000": {"value": "001234.56", "scale": 2, "length": 4},
+                                       "00010001": {"value": "000123.45", "scale": 2, "length": 4}}
+        MockWorkbench._simeter_oad = {}
+
+    def run_wb(self, *args):
+        env = dict(os.environ, WORKBENCH_BASE="http://127.0.0.1:%d" % self.port)
+        return subprocess.run([sys.executable, WB] + list(args), capture_output=True, text=True, env=env, timeout=60)
+
+    def test_hex_reply_ok(self):
+        p = self.run_wb("simeter", "hex", "68123456789012681104333334336816")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("应答帧", p.stdout)
+        self.assertIn("001234.56", p.stdout)
+
+    def test_hex_wrong_addr_hint(self):
+        p = self.run_wb("simeter", "hex", "68999999999999681104333334334816")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("表地址不是本表", p.stdout)
+        self.assertIn("误诊", p.stdout)
+
+    def test_hex_cs_error_hint(self):
+        p = self.run_wb("simeter", "hex", "68123456789012681104333334334816")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("CS", p.stdout)
+        self.assertIn("+33H", p.stdout)
+
+    def test_data_set_backup_verify(self):
+        p = self.run_wb("simeter", "data", "set", "--di", "00010000", "--value", "000999.99")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        j = json.loads(p.stdout.strip())
+        self.assertEqual(j["verdict"], "set_ok")
+        self.assertEqual(j["backup"]["old"]["value"], "001234.56")
+        self.assertIn("还原", j["hint"])
+        # mock 侧确认真的写进去了
+        self.assertEqual(MockWorkbench._simeter_data["00010000"]["value"], "000999.99")
+
+    def test_data_set_missing_di(self):
+        p = self.run_wb("simeter", "data", "set", "--di", "99999999", "--value", "1")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("不存在", p.stderr)
+
+    def test_oad_set_and_render(self):
+        import tempfile
+        f = os.path.join(tempfile.mkdtemp(), "oad.json")
+        json.dump({"entries": [{"oad": "20000201", "data_hex": "1101", "length": 2},
+                               {"oad": "20000200", "missing": True, "length": 2}]}, open(f, "w"))
+        p = self.run_wb("simeter", "oad", "set", "--entries-file", f)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(MockWorkbench._simeter_oad), 2)
+        g = self.run_wb("simeter", "oad", "get")
+        self.assertIn("missing→不应答", g.stdout)
+        r = self.run_wb("simeter", "oad", "set", "--reset")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(MockWorkbench._simeter_oad, {})
+
+    def test_status(self):
+        p = self.run_wb("simeter", "status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("123456789012", p.stdout)
+        self.assertIn("frames 增量", p.stdout)
 
 
 class TestSimcon(unittest.TestCase):

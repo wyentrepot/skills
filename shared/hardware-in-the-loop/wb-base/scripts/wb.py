@@ -1526,7 +1526,239 @@ def cmd_simcon_close(ctx, args):
              "用它释放后重试，不要反复重提 verify")
 
 
-# ---------------------------------------------------------------- wb flash run（一条命令编排整条烧录链）
+# ---------------------------------------------------------------- wb simeter（模拟电表域，wb-simeter 固化）
+#
+# 判据来源（wb-simeter/SKILL.md，脚本化前原文小节）：
+#   §1 定位：写操作全走直连面 /api/simeter/*（免 Bearer）；v2 只有 simeter_frames.read 只读——别走 v2 改表。
+#   §4.2/§6 红线：改表态前先备份、改完回读核对、实验后恢复——backup→set→verify 由 set_data/set_config 代码保证。
+#   §5 对档联调：出厂地址 000000000001 与档案不一致时读数静默无应答（最易误诊链路）——handle_hex 判读
+#      直接区分"非本表地址"与"无此 DI"与"CS 错"。
+#   §4.1 OAD：缺项 missing=true 不应答；effective=API 运行时集 > 文件层；实验后 reset=true 回落。
+#   §4.2：工作台重启带走 simeter 会话（重开后才恢复）；链路是否在动看 /frames 增量别看 rx/tx 累计。
+
+SIMETER_DIRECT = "/api/simeter"  # 直连面（免 Bearer；写操作只走这里）
+
+
+def cmd_simeter_status(ctx, args):
+    j = get(SIMETER_DIRECT + "/status", timeout=15)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        return
+    brain = j.get("brain") or {}
+    ser = j.get("serial")
+    out(ctx, "电表脑: addr=%s version=%s baud=%s parity=%s (rx=%s tx=%s 累计值，链路是否在动看 frames 增量)"
+        % (brain.get("addr"), brain.get("version"), brain.get("baudrate"), brain.get("parity"),
+           brain.get("rx_count"), brain.get("tx_count")))
+    if ser:
+        out(ctx, "串口: %s @%s %s 已打开" % (ser.get("port") or ser.get("mapping_id"),
+                                            ser.get("baudrate"), ser.get("parity")))
+    else:
+        out(ctx, "串口: 未打开（wb simeter open）")
+    out(ctx, "会话: %s（工作台重启会带走会话与 frames——重开后必须重新 open）"
+        % ("活动 " + str((j.get("session") or {}).get("session_id")) if j.get("session") else "无"))
+    out(ctx, "下一步: wb simeter hex '<645请求帧>'（无串口调测）或 open 后 send_hex/frames")
+
+
+def cmd_simeter_open(ctx, args):
+    body = {}
+    if args.mapping:
+        body["mapping_id"] = args.mapping
+    if args.port:
+        body["port"] = args.port
+    if args.baudrate:
+        body["baudrate"] = args.baudrate
+    # WSL pts 不接受 PARENB：经桥/虚拟串口一律 parity=N（线参由对端决定，wb-simeter §5-6）
+    body["parity"] = "N"
+    j = post(SIMETER_DIRECT + "/open", body, timeout=30)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        ctx["exit"] = 0 if not j.get("http_error") else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ open 失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        if j.get("http_error") == 409:
+            out(ctx, "   409 已打开/资源被占：物理独占非 bug；先 wb simeter close 或让占用方释放")
+        ctx["exit"] = 1
+        return
+    out(ctx, "✅ 表口已开（parity 恒 N，WSL pts 不吃 PARENB）。调完 wb simeter close 释放")
+
+
+def cmd_simeter_close(ctx, args):
+    j = post(SIMETER_DIRECT + "/close", {}, timeout=30)
+    ok = not j.get("http_error")
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        ctx["exit"] = 0 if ok else 1
+        return
+    out(ctx, "✅ 表口已关、资源注册解除" if ok else "❌ close 失败: %s" % json.dumps(j, ensure_ascii=False)[:200])
+    ctx["exit"] = 0 if ok else 1
+
+
+def _simeter_post(ctx, path, body, timeout=30):
+    j = post(SIMETER_DIRECT + path, body, timeout=timeout)
+    if j.get("http_error"):
+        raise WbError("api", "%s 失败（%s）: %s" % (path, j.get("http_error"),
+                      json.dumps(j, ensure_ascii=False)[:300]), 1)
+    return j
+
+
+def cmd_simeter_hex(ctx, args):
+    """无串口调测：喂 645/698 请求帧 → 应答帧（不开串口，验证表逻辑最快路径）。"""
+    hexstr = "".join(args.hexstr.replace(" ", "").replace("-", "").split())
+    if not re.fullmatch(r"[0-9a-fA-F]+", hexstr) or len(hexstr) < 14:
+        raise WbError("usage", "hex 非法（偶数位十六进制，如 6899…6811043333…4816）", 2)
+    j = post(SIMETER_DIRECT + "/handle_hex", {"hex": hexstr.upper()}, timeout=30)
+    note = j.get("note") or {}
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        ctx["exit"] = 0 if j.get("reply_hex") else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ %s" % json.dumps(j, ensure_ascii=False)[:300])
+        ctx["exit"] = 1
+        return
+    if j.get("reply_hex"):
+        out(ctx, "✅ 应答帧: %s" % j["reply_hex"])
+        if j.get("reply_wire_hex") and j["reply_wire_hex"] != j["reply_hex"]:
+            out(ctx, "   线上形态: %s" % j["reply_wire_hex"])
+        if note.get("value"):
+            out(ctx, "   DI=%s func=%s value=%s" % (note.get("di"), note.get("func"), note.get("value")))
+        else:
+            out(ctx, "   func=%s%s" % (note.get("func"), (" DI=%s" % note.get("di")) if note.get("di") else ""))
+    else:
+        out(ctx, "❌ 无应答（这是业务判定不是服务故障）: %s" % json.dumps(note, ensure_ascii=False)[:300])
+        if note.get("mine") is False or "非本表" in str(note.get("func", "")):
+            out(ctx, "   表地址不是本表当前地址（当前 addr 见 wb simeter status）：对档先 POST /config 设地址"
+                     "——出厂 000000000001 与档案不一致时读数静默无应答，最易误诊成链路故障")
+        elif "CS" in str(note.get("error", "")) + str(note.get("func", "")):
+            out(ctx, "   CS 校验失败从站丢弃：CS=Σ(第一个 68 起…CS 前) mod 256，数据域要 +33H 传输、"
+                     "DI 低位在前（显示序 00010000 → 线上 33 33 34 33）")
+        elif "无此DI" in str(note.get("func", "")):
+            out(ctx, "   表内没有这个 DI：wb simeter status/config 看寄存器表（00010000=正向有功总电能…）")
+    ctx["exit"] = 0 if j.get("reply_hex") else 1
+
+
+def cmd_simeter_frames(ctx, args):
+    qs = ["limit=%d" % max(1, args.limit)]
+    if args.dir:
+        qs.append("dir=%s" % args.dir)
+    if args.after_seq:
+        qs.append("after_seq=%d" % args.after_seq)
+    j = get(SIMETER_DIRECT + "/frames?" + "&".join(qs), timeout=30)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ %s" % json.dumps(j, ensure_ascii=False)[:300])
+        ctx["exit"] = 1
+        return
+    entries = j.get("entries") or []
+    sess = j.get("session")
+    out(ctx, "session=%s %d 条（dir=%s）——链路是否在动看这里增量，别看 rx/tx 累计计数"
+        % (sess, len(entries), args.dir or "all"))
+    for e in entries:
+        out(ctx, "  %s" % json.dumps(e, ensure_ascii=False)[:300])
+    nxt = (entries[-1].get("seq") if entries and isinstance(entries[-1], dict) else None)
+    if nxt:
+        out(ctx, "   翻页/增量: --after-seq %s" % nxt)
+
+
+def cmd_simeter_data(ctx, args):
+    """读/设数据标识项。set 走 备份→改→回读 三步（红线 1 由代码保证）。"""
+    if args.action == "get":
+        j = get(SIMETER_DIRECT + "/data", timeout=15)
+        regs = (j.get("registers") or {})
+        if args.di:
+            item = regs.get(args.di)
+            out(ctx, "DI=%s %s" % (args.di, json.dumps(item, ensure_ascii=False) if item else "不存在（寄存器键见全量）"))
+            if not item:
+                out(ctx, "   现有键: %s" % ", ".join(list(regs.keys())[:12]))
+        else:
+            for k, v in list(regs.items())[:20]:
+                out(ctx, "  %s = %s" % (k, json.dumps(v, ensure_ascii=False)[:120]))
+        return
+    if not args.value:
+        raise WbError("usage", "set 需要 --value（改表态动真实状态，三步自动走）", 2)
+    cur = get(SIMETER_DIRECT + "/data", timeout=15)
+    item = (cur.get("registers") or {}).get(args.di)
+    if not item:
+        raise WbError("usage", "DI=%s 不存在（先 get 看寄存器键）" % args.di, 2)
+    backup = {"di": args.di, "old": item}
+    _simeter_post(ctx, "/data", {"di": args.di, "value": args.value,
+                                 "scale": item.get("scale"), "length": item.get("length")})
+    after = get(SIMETER_DIRECT + "/data", timeout=15)
+    now = (after.get("registers") or {}).get(args.di) or {}
+    ok = str(now.get("value")) == str(args.value)
+    res = {"verdict": "set_ok" if ok else "verify_failed",
+           "di": args.di, "backup": backup, "now": now}
+    if ok:
+        res["hint"] = "联调结束按 backup.old 还原（wb simeter data set --di %s --value '%s'）" % (args.di, item.get("value"))
+    else:
+        res["hint"] = "写后回读值不一致（写失败或格式被归一化），人工核对"
+    print(json.dumps({k: v for k, v in res.items() if v is not None}, ensure_ascii=False, indent=2))
+    ctx["exit"] = 0 if ok else 1
+
+
+def cmd_simeter_config(ctx, args):
+    """读/改表配置（addr/version/baudrate/parity）。set 同样 备份→改→回读。"""
+    if args.action == "get":
+        j = get(SIMETER_DIRECT + "/config", timeout=15)
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        return
+    cur = get(SIMETER_DIRECT + "/config", timeout=15)
+    backup = {k: cur.get(k) for k in ("addr", "version", "baudrate", "parity")}
+    body = {k: v for k, v in (("addr", args.addr), ("version", args.version)) if v}
+    if not body:
+        raise WbError("usage", "set 需要 --addr 或 --version（07|97）", 2)
+    _simeter_post(ctx, "/config", body)
+    after = get(SIMETER_DIRECT + "/config", timeout=15)
+    changed = {k: {"backup": backup[k], "now": after.get(k)} for k in body
+               if str(after.get(k)) != str(body[k])}
+    res = {"verdict": "set_ok" if not changed else "verify_failed",
+           "backup": backup, "set": body, "mismatch": changed or None,
+           "hint": "对档联调：addr 要与 simcon 档案地址一致；联调结束按 backup 还原（--addr %s）" % backup.get("addr")}
+    print(json.dumps({k: v for k, v in res.items() if v is not None}, ensure_ascii=False, indent=2))
+    ctx["exit"] = 0 if res["verdict"] == "set_ok" else 1
+
+
+def cmd_simeter_clock(ctx, args):
+    _simeter_post(ctx, "/clock", {"time": args.time})
+    out(ctx, "✅ 表内时钟已设 %s（动真实状态，用例后留意还原需求）" % args.time)
+
+
+def cmd_simeter_oad(ctx, args):
+    """698 采集 OAD 数据集：查看三层视图 / 设运行时集（缺项 missing 不应答）/ 回落文件层。"""
+    if args.action == "get":
+        j = get(SIMETER_DIRECT + "/oad", timeout=15)
+        eff = j.get("effective") or {}  # 实机形状：effective/runtime 都是 {oad: entry} 字典
+        out(ctx, "effective（生效视图，API 运行时集 > 文件层）%d 项:" % len(eff))
+        for oad, e in list(eff.items())[:20]:
+            miss = " missing→不应答" if e.get("missing") else ""
+            out(ctx, "  %s = %s (len=%s)%s%s"
+                % (oad, e.get("data_hex"), e.get("length"), miss,
+                   (" # " + e.get("note")) if e.get("note") else ""))
+        rt = j.get("runtime")
+        out(ctx, "runtime: %s%s"
+            % ("已设 %d 项" % len(rt or {}), "" if rt else "（未设置，生效=文件层）"))
+        if j.get("file_path"):
+            out(ctx, "file 载体: %s%s" % (j.get("file_path"),
+                 ("（读取失败：%s）" % j.get("file_error")) if j.get("file_error") else ""))
+        return
+    if args.reset:
+        _simeter_post(ctx, "/oad", {"reset": True})
+        out(ctx, "✅ 运行时 OAD 集已回落到文件层（实验后恢复口径）")
+        return
+    if not args.entries_file:
+        raise WbError("usage", "set 需要 --entries-file（JSON: entries:[{oad,data_hex|missing,length}]）"
+                               "或 --reset 回落", 2)
+    entries = json.load(open(os.path.abspath(os.path.expanduser(args.entries_file))))
+    entries = entries.get("entries") if isinstance(entries, dict) else entries
+    _simeter_post(ctx, "/oad", {"entries": entries})
+    out(ctx, "✅ 运行时 OAD 集 %d 项已设（missing:true 项不应答；实验后 wb simeter oad set --reset 回落）"
+        % len(entries))
+
+
+
 
 def _latest_bin(repo):
     """读工程根 latest_flash.json（build_variants.sh 打包后生成），取最新产物。"""
@@ -2066,6 +2298,54 @@ def build_parser():
     ls = lsub.add_parser("stop", help="停止串口采集释放 listener 口（与建索引互斥）")
     ls.add_argument("--force", action="store_true")
     ls.set_defaults(cmd_fn=cmd_listener_stop)
+
+    s = sub.add_parser("simeter", help="模拟电表 645/698 从站（写操作走直连面免 Bearer；改表态自动备份回读）")
+    msub = s.add_subparsers(dest="simeter_action", required=True)
+
+    sm = msub.add_parser("status", help="电表脑+串口+会话状态")
+    sm.set_defaults(cmd_fn=cmd_simeter_status)
+
+    sm = msub.add_parser("open", help="开表口（mapping_id 或显式 port；parity 恒 N）")
+    sm.add_argument("--mapping", default=None, help="工作台模式 mapping_id（如 listener/simeter）")
+    sm.add_argument("--port", help="显式端口（/dev/pts/N）")
+    sm.add_argument("--baudrate", type=int, default=None)
+    sm.set_defaults(cmd_fn=cmd_simeter_open)
+
+    sm = msub.add_parser("close", help="关表口释放资源注册")
+    sm.set_defaults(cmd_fn=cmd_simeter_close)
+
+    sm = msub.add_parser("hex", help="无串口调测：喂 645/698 请求帧 → 应答帧（最快验证表逻辑）")
+    sm.add_argument("hexstr", help='645 请求帧 hex，如 "68123456789012681104333334336816"')
+    sm.set_defaults(cmd_fn=cmd_simeter_hex)
+
+    sm = msub.add_parser("frames", help="会话帧日志（链路是否在动看增量，别看 rx/tx 累计）")
+    sm.add_argument("--dir", choices=["rx", "tx", "event"], default=None)
+    sm.add_argument("--after-seq", type=int, default=None)
+    sm.add_argument("--limit", type=int, default=50)
+    sm.set_defaults(cmd_fn=cmd_simeter_frames)
+
+    sm = msub.add_parser("data", help="读/设数据标识项（set 自动 备份→改→回读，红线由代码保证）")
+    sm.add_argument("action", choices=["get", "set"])
+    sm.add_argument("--di", default="00010000", help="显示序，如 00010000=正向有功总电能")
+    sm.add_argument("--value", help="新值，如 '001234.56'")
+    sm.set_defaults(cmd_fn=cmd_simeter_data)
+
+    sm = msub.add_parser("config", help="读/改表配置 addr/version（set 自动 备份→改→回读）")
+    sm.add_argument("action", choices=["get", "set"])
+    sm.add_argument("--addr", help="12 位 BCD 表地址（对档联调设成 simcon 档案地址）")
+    sm.add_argument("--version", choices=["07", "97"], default=None, help="645 协议版本")
+    sm.set_defaults(cmd_fn=cmd_simeter_config)
+
+    sm = msub.add_parser("clock", help="设表内时钟")
+    sm.add_argument("--time", required=True, help="YYYY-MM-DD HH:MM:SS")
+    sm.set_defaults(cmd_fn=cmd_simeter_clock)
+
+    sm = msub.add_parser("oad", help="698 采集 OAD 数据集（三层视图/设运行时集/回落文件层）")
+    sm.add_argument("action", choices=["get", "set"])
+    sm.add_argument("--entries-file", help='JSON: entries:[{"oad":"20000201","data_hex":"1101","length":2}]'
+                                           '（缺项 {"oad":"…","missing":true,"length":2}）')
+    sm.add_argument("--reset", action="store_true", help="运行时集回落到文件层（实验后恢复口径）")
+    sm.set_defaults(cmd_fn=cmd_simeter_oad)
     return p
 
 
