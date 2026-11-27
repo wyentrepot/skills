@@ -73,3 +73,39 @@
   解码好，直接取用。
 - 搜表期间 CCO 关白名单过滤（库卡 94）：现场看到 `ASSOC_RSLT_OUTOFLIST`（reason=1）时，
   要么先下发档案要么先跑一轮主动注册——这是业务态，不是故障。
+
+---
+
+# 串口会话与侦听台脚本化实测差异（2026-11-27 第二批）
+
+> wb-serial v2.0.0 / wb-listener v2.0.0 脚本化（session send/log/identify、listener index/frames/trace）
+> 真机冒烟发现的实机响应形状与文档差异。活判据已进 wb.py 与两技能判读表，此处留过程。
+
+## 8. 会话日志行是 dict 不是字符串
+
+- **文档口径**：`/api/module-serial/sessions/{id}/logs` 的 `lines` 是字符串行（含 `[RX]` 前缀）。
+- **实机**：每行是 dict `{seq, ts, dir, text}`（dir=TX/RX/EVENT），`[RX]` 判定要在渲染后做。
+- **固化**：`_session_logs_tail` 统一渲染成 `[seq][ts][DIR] text`，两种形状都兼容。
+
+## 9. 业务日志流把命令回显判定冲成假阳性
+
+- **现象**：STA beacon/工厂日志持续打印且也是 `[RX]` 行，send 后按"有新 RX 行"判回显，
+  `version` 还没应答就判 echo_ok，echo 里全是业务日志——STA 实测踩中。
+- **固化**：回显判定排除业务日志行（统一特征：行内有 `N | info|warn|error |` 源码定位，
+  正则 `\d{4,} \| (info|warn|error|debug) \|` 与 `.c (\d+)`）；窗内只有业务日志 = no_echo。
+
+## 10. 建索引轮询状态值是 completed 不是 idle
+
+- **文档口径**（隐含）：轮询到"idle"当完成。
+- **实机**：状态机 idle(未开始)→completed/error；completed 才是完成终态。轮询判 completed 后退出。
+
+## 11. 帧列表行形状与断跳追踪受理形状
+
+- **帧列表**：信封是 `{items, total, after_id, limit, offset}`（键是 items），行字段
+  `frame_id/sequence/log_time/byte_length/summary/parse_error`——深度解析字段（FrmType/NID…）
+  在 summary 字符串里，是否可用取决于 parse_backend 档位。游标用响应 `after_id`。
+- **断跳追踪**：受理回 operation 信封 `{operation_id, kind:listener_trace, state:waiting}`，
+  结果轮询 `GET /api/ai/v1/operations/{id}`（快照端点；`/wait` 端点回空 result），报告在
+  `result.report`（含 trace_id/summary/rounds/proxy_graph）。
+- **0 轮次是正常业务事实**：GW 层日志无 0001/0003 业务帧时 rounds=[]、bad_frames=8——
+  CLI 空报告给"换特征/扩窗/先找帧再反推"提示，不引导怀疑服务故障。

@@ -40,8 +40,20 @@ SIMCON_LEASE_HELD = False       # True=口被占（verify 提交被拒）
 SIMCON_VERIFY_POLLS = {}        # job_id -> GET 次数（模拟异步）
 VR_BODIES = []                  # 记录 verification-runs 提交体（验证 task 包裹 + mapping_id）
 
+# ---- module session mock 状态 ----
+SESSION_LOGS = {}               # session_id -> {"lines": [...], "last_seq": N}
+SESSION_SEND_SEQ = {}           # session_id -> 发送时标记的游标
+MA_BODIES = []                  # 记录 module-actions 提交体
+
+# ---- listener mock 状态 ----
+LISTENER_COLLECTING = False     # True=串口采集中（建索引 409）
+LISTENER_OPEN_BODIES = []
+
 
 class MockWorkbench(BaseHTTPRequestHandler):
+    _ls_state = {"state": "idle", "index_id": None, "frame_count": 0, "line_count": 0,
+                 "text_count": 0, "untimed_count": 0, "progress": 0.0}
+
     def log_message(self, *a):  # 静默
         pass
 
@@ -133,6 +145,75 @@ class MockWorkbench(BaseHTTPRequestHandler):
                                     "result": {"result": {"run_id": "run-sim-2", "steps": [
                                         {"name": "s1", "result": "fail",
                                          "reason": "构帧失败:缺少参数 duration", "sent_hex": ""}]}}})
+        # ---- module session ----
+        m = __import__("re").search(r"/api/module-serial/sessions/(ms-[0-9a-z]+)/logs\?after=(-?\d+)", self.path)
+        if m:
+            sid, after = m.group(1), int(m.group(2))
+            st = SESSION_LOGS.setdefault(sid, {"lines": [], "last_seq": 100})
+            if after == -1:
+                return self._json(200, {"lines": st["lines"], "last_seq": st["last_seq"],
+                                        "channel": "x", "session_id": sid})
+            fresh = st["lines"][after - 100:] if st["last_seq"] > after else []
+            return self._json(200, {"lines": fresh, "last_seq": st["last_seq"],
+                                    "channel": "x", "session_id": sid})
+        if self.path.startswith("/api/ai/v2/jobs/ma-fail"):
+            return self._json(200, {"job_id": "ma-fail", "job_state": "succeeded",
+                                    "result": {"result": {"session_id": "ms-x", "owned": True,
+                                                          "result": {"sent": 8}},
+                                              "job_state": "succeeded"}})
+        if self.path.startswith("/api/ai/v2/jobs/job-ma"):
+            return self._json(200, {"job_id": "job-ma", "job_state": "succeeded",
+                                    "result": {"result": {"session_id": "ms-test123", "owned": True}}})
+        if self.path.startswith("/api/ai/v2/jobs/job-ma-send"):
+            return self._json(200, {"job_id": "job-ma-send", "job_state": "succeeded",
+                                    "result": {"result": {"sent": 8}}})
+        # ---- listener ----
+        if self.path.startswith("/api/listener/logs/status"):
+            st = getattr(self, "_ls_state", None) or MockWorkbench._ls_state
+            return self._json(200, st)
+        if self.path.startswith("/api/ai/v1/listener/traces/"):
+            # GET 快照：trace_id 末段；POST 在 do_POST。GET /traces（列表）也到这里，给空列表
+            tid = self.path.rstrip("/").split("/")[-1]
+            if tid == "traces":
+                return self._json(200, {"traces": []})
+            return self._json(200, {"state": "completed",
+                                    "result": {"trace_id": tid, "report": {
+                                        "summary": {"rounds": 3, "meters": 5, "full_chain": 2,
+                                                    "no_ack": 1, "no_response": 0, "denied": 1,
+                                                    "no_confirm": 0},
+                                        "rounds": [{"cluster": "10:00:01", "flows": [
+                                            {"key": "066110000066", "chain": "sent→acked→responded"}],
+                                            "meter_table": {"ok": ["1", "2"], "denied": ["3"], "missing": ["4", "5"]}}]}}})
+        if self.path.startswith("/api/ai/v1/operations/op-tr1"):
+            return self._json(200, {"state": "succeeded", "result": {"report": {
+                "trace_id": "tr-1", "summary": {"rounds": 3, "meters": 5, "full_chain": 2,
+                                                "no_ack": 1, "no_response": 0, "denied": 1,
+                                                "no_confirm": 0},
+                "rounds": [{"cluster": "10:00:01", "flows": [
+                    {"key": "066110000066", "chain": "sent→acked→responded"}],
+                    "meter_table": {"ok": ["1", "2"], "denied": ["3"], "missing": ["4", "5"]}}]}}})
+        if self.path.startswith("/api/ai/v1/listener/indexes/") and "/frames?" in self.path:
+            q = self.path.split("?", 1)[1]
+            after = None
+            for kv in q.split("&"):
+                if kv.startswith("after_id="):
+                    after = kv.split("=", 1)[1]
+            rows = [{"frame_id": "f%d" % i, "id": "f%d" % i, "log_time": "10:0%d:00.000" % (i % 10),
+                     "byte_length": 112, "summary": "{'Info': {'InfoLen': 22}}",
+                     "parse_error": "None"} for i in range(101, 151)]
+            if after == "f150":  # 第二页
+                rows = [{"frame_id": "f%d" % i, "id": "f%d" % i, "log_time": "10:05:00.000",
+                         "byte_length": 64, "summary": "leave_ind downlink",
+                         "parse_error": "None"} for i in range(151, 161)]
+            resp = {"items": rows, "total": 160 if after else 150,
+                    "after_id": ("f160" if after else "f150"), "has_more": bool(after)}
+            return self._json(200, resp)
+        if self.path.startswith("/api/ai/v1/listener/indexes"):
+            return self._json(200, {"indexes": [
+                {"index_id": "idx-20261127-095722", "frame_count": 1042,
+                 "source_path": "/01-issuse/安徽营销双模/ZTTLOG.txt"}]})
+        if self.path.startswith("/api/ai/v1/listener/stop"):
+            return self._json(200, {"stopped": True})
         if "/evidence" in self.path:
             return self._json(200, {"level": "L1", "items": []})
         return self._json(404, {"detail": "no route " + self.path})
@@ -151,10 +232,32 @@ class MockWorkbench(BaseHTTPRequestHandler):
                 if body.get("force"):
                     return self._json(200, {"job_state": "succeeded"})
                 return self._json(409, {"code": "409", "message": "会话仍有活动观察任务，不能停止"})
+            if body.get("action") == "send":
+                sid = body.get("session_id")
+                st = SESSION_LOGS.setdefault(sid, {"lines": [], "last_seq": 100})
+                base = st["last_seq"]
+                st["lines"].append("[%d] [12:00:00.000] [TX] %s" % (base + 1, body.get("text", "")))
+                st["lines"].append("[%d] [12:00:00.500] [RX] Software : VENUS8M_R5252" % (base + 2))
+                st["lines"].append("[%d] [12:00:00.500] [RX] sversion : 002601\r\n" % (base + 3))
+                st["lines"].append("[%d] [12:00:00.600] [RX] diqu name : AN_HUI_MODE" % (base + 4))
+                st["last_seq"] = base + 4
+                return self._json(202, {"job_state": "succeeded", "job_id": "job-ma-send",
+                                        "result": {"result": {"sent": len(body.get("text", ""))}}})
             if body.get("mapping_id") == "bad-port":
                 return self._json(409, {"code": 409, "message": "串口占用"})
-            return self._json(200, {"job_state": "succeeded",
-                                    "result": {"result": {"session_id": "ms-test123"}}})
+            sid = "ms-test123"
+            SESSION_LOGS.setdefault(sid, {"lines": [], "last_seq": 100})
+            return self._json(202, {"job_state": "succeeded", "job_id": "job-ma",
+                                    "result": {"result": {"session_id": sid, "owned": True}}})
+        if self.path.startswith("/api/listener/logs/open"):
+            LISTENER_OPEN_BODIES.append(body)
+            if LISTENER_COLLECTING:
+                return self._json(409, {"code": "409", "message": "串口采集中，禁止建索引"})
+            MockWorkbench._ls_state = {"state": "idle", "index_id": "idx-mock-1",
+                                       "frame_count": 1042, "line_count": 2000,
+                                       "text_count": 3, "untimed_count": 1,
+                                       "progress": 100.0}
+            return self._json(202, {"accepted": True})
         if self.path.startswith("/api/ai/v2/flash-jobs"):
             FLASH_BODIES.append(body)
             k = body.get("client_request_id")
@@ -208,6 +311,9 @@ class MockWorkbench(BaseHTTPRequestHandler):
             return self._json(202, {"job_state": "running", "job_id": "sim-vr-run"})
         if self.path.startswith("/api/ai/v1/simcon/close"):
             return self._json(200, {"closed": True})
+        if self.path.startswith("/api/ai/v1/listener/traces"):
+            return self._json(200, {"operation_id": "op-tr1", "kind": "listener_trace",
+                                    "state": "waiting"})
         return self._json(404, {"detail": "no route " + self.path})
 
 
@@ -588,6 +694,145 @@ class TestSimcon(unittest.TestCase):
         p = self.run_wb("simcon", "close")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("串口释放", p.stdout)
+
+
+class TestSessionSend(unittest.TestCase):
+    """wb-serial 域：发送→等回显→游标增量、板身份解析、stop force 兜底。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockWorkbench)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        SESSION_LOGS.clear()
+        MA_BODIES.clear()
+        global LISTENER_COLLECTING
+        LISTENER_COLLECTING = False
+
+    def run_wb(self, *args):
+        env = dict(os.environ, WORKBENCH_BASE="http://127.0.0.1:%d" % self.port)
+        return subprocess.run([sys.executable, WB] + list(args), capture_output=True, text=True, env=env, timeout=60)
+
+    def test_send_echo_and_cursor(self):
+        p = self.run_wb("session", "send", "cco", "version")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        j = json.loads(p.stdout.strip())
+        self.assertEqual(j["verdict"], "echo_ok")
+        self.assertIn("Software : VENUS8M_R5252", j["echo"])
+        self.assertGreater(j["last_seq"], 100, "游标必须前进（增量协议在脚本内维护）")
+
+    def test_send_no_echo_hint(self):
+        # 空 SESSION_LOGS：ensure 建的 ms-test123 无 RX 行 → no_echo 提示纯日志口自证
+        p = self.run_wb("session", "send", "cco", "version", "--wait-echo", "1")
+        self.assertEqual(p.returncode, 1)
+        j = json.loads(p.stdout.strip())
+        self.assertEqual(j["verdict"], "no_echo")
+        self.assertIn("纯日志口", j["hint"])
+
+    def test_identify_parses_branch_proxy(self):
+        p = self.run_wb("session", "identify", "--mapping", "sta-main")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        j = json.loads(p.stdout.strip())
+        self.assertEqual(j["verdict"], "identified")
+        ident = j["identity"]
+        self.assertEqual(ident["sversion"], "002601")
+        self.assertEqual(ident["diqu_name"], "AN_HUI_MODE")
+        self.assertEqual(ident["firmware_branch"], "v2",
+                         "无 temperature 行 = v2 分支（代理判据固化）")
+        self.assertIn("代理判据", ident["inference_basis"])
+
+    def test_log_tail_after_minus_one(self):
+        sid = "ms-log"
+        SESSION_LOGS[sid] = {"lines": ["l1", "l2", "l3"], "last_seq": 103}
+        p = self.run_wb("session", "log", "--session-id", sid, "--tail", "2")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("last_seq=103", p.stdout)
+        self.assertIn("l2", p.stdout)
+        self.assertIn("l3", p.stdout)
+        self.assertNotIn(" l1\n", p.stdout)  # tail 截断生效
+
+
+class TestListener(unittest.TestCase):
+    """wb-listener 域：建索引互斥 409、可索引性判定、after_id 游标、断跳报告。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockWorkbench)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls.tmp = tempfile.mkdtemp()
+        cls.log = os.path.join(cls.tmp, "ZTTLOG.txt")
+        open(cls.log, "w").write("[000001][13:43:46.844]7E FF 02 … 7E\n" * 10)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        global LISTENER_COLLECTING
+        LISTENER_COLLECTING = False
+        LISTENER_OPEN_BODIES.clear()
+
+    def run_wb(self, *args):
+        env = dict(os.environ, WORKBENCH_BASE="http://127.0.0.1:%d" % self.port)
+        return subprocess.run([sys.executable, WB] + list(args), capture_output=True, text=True, env=env, timeout=60)
+
+    def test_index_ok_and_next_step(self):
+        p = self.run_wb("listener", "index", self.log)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("idx-mock-1", p.stdout)
+        self.assertIn("帧数=1042", p.stdout)
+        self.assertIn("wb listener frames --index idx-mock-1", p.stdout)
+
+    def test_index_409_collecting(self):
+        global LISTENER_COLLECTING
+        LISTENER_COLLECTING = True
+        p = self.run_wb("listener", "index", self.log)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("409", p.stdout)
+        self.assertIn("互斥", p.stdout)
+        self.assertIn("listener stop", p.stdout)
+
+    def test_index_missing_file(self):
+        p = self.run_wb("listener", "index", "/nonexistent/ZTTLOG.txt")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("不存在", p.stderr)
+
+    def test_frames_pagination_cursor(self):
+        p = self.run_wb("listener", "frames", "--index", "idx-mock-1", "--limit", "50")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("50 条", p.stdout)
+        self.assertIn("翻页: --after-id f150", p.stdout)  # 游标=上一页最后一条 frame_id
+        # 第二页
+        p2 = self.run_wb("listener", "frames", "--index", "idx-mock-1", "--limit", "50",
+                         "--after-id", "f150")
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertIn("leave_ind", p2.stdout)
+
+    def test_frames_requires_index(self):
+        p = self.run_wb("listener", "frames")
+        self.assertEqual(p.returncode, 2)
+
+    def test_trace_breakpoint_report(self):
+        p = self.run_wb("listener", "trace", "--app-id", "0003",
+                        "--start", "10:00:00", "--end", "10:10:00")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("断跳报告", p.stdout)
+        self.assertIn("无ACK=1", p.stdout)
+        self.assertIn("ok=2 denied=1 missing=2", p.stdout)
+
+    def test_trace_requires_window(self):
+        p = self.run_wb("listener", "trace", "--app-id", "0003")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--start/--end", p.stderr)
 
 
 if __name__ == "__main__":

@@ -501,6 +501,592 @@ def cmd_evidence(ctx, args):
         out(ctx, "  %s" % json.dumps(it, ensure_ascii=False)[:400])
 
 
+# ---------------------------------------------------------------- wb session send / log（模块串口会话域，wb-serial 固化）
+#
+# 判据来源（wb-serial/SKILL.md，脚本化前原文小节）：
+#   §2.1 ensure 幂等：已存在则复用，不存在则创建并打开；409=物理独占不是 bug。
+#   §2.2 send：响应只回"发了 N 字节"，命令回显落在会话日志——必须等 2~3s 再读。
+#   §2.3 stop：有活跃观察任务时普通 stop 409；历史残留观察挡路时 force:true 有多次先例。
+#   §3 日志增量：after=-1 不是增量（倒 5000 行环形缓冲）；真增量是回传上一轮的 last_seq。
+#   §2.5 板身份：version/fcversion 两端都有；temperature 行只在 v7 分支编译（固件分支代理判据）；
+#        日志必须按 mapping_id 筛（STA beacon 持续刷新 mtime，全局取最新会读到别的板子）。
+
+def _module_action(ctx, action, session_id=None, module=None, mapping=None, text=None,
+                   force=False, timeout=60):
+    body = {"action": action, "client_request_id": "%s-%d" % (action, int(time.time() * 1000))}
+    if session_id:
+        body["session_id"] = session_id
+    if module:
+        body["module"] = module
+    if mapping:
+        body["mapping_id"] = mapping
+    if text is not None:
+        body["text"] = text
+        body["append_newline"] = True
+    if force:
+        body["force"] = True
+    j = post("/api/ai/v2/module-actions", body, timeout=timeout)
+    if not ctx.get("json"):
+        pass
+    return j
+
+
+def _module_wait_job(job_id, tries=30):
+    for _ in range(tries):
+        j = get("/api/ai/v2/jobs/%s" % job_id, timeout=30)
+        if j.get("job_state") in ("succeeded", "error", "failed", "cancelled", "interrupted"):
+            return j
+        time.sleep(1)
+    return j
+
+
+def _module_session_ensure(ctx, module, mapping):
+    """ensure 幂等：返回 (session_id, owned)。409 输出占用提示后返回 (None, None)。"""
+    j = _module_action(ctx, "ensure", module=module, mapping=mapping)
+    env = _module_wait_job(j.get("job_id")) if j.get("job_id") else j
+    payload = (env.get("result") or {}).get("result") or env.get("result") or {}
+    sid = _find_session_id(payload) or _find_session_id(env)
+    owned = bool(payload.get("owned", True))
+    if not sid:
+        return None, None, mask(env)
+    return sid, owned, None
+
+
+def _session_logs_tail(session_id, after=-1, timeout=30):
+    """读会话日志。返回 (lines, last_seq, raw)。after=-1 是当前缓冲尾部（≤5000 行），
+    真增量必须回传上一轮的 last_seq（wb-serial §3）。
+    实机（2026-11-27）行是 dict {seq, ts, dir, text}（dir=TX/RX/EVENT），
+    旧版是字符串——统一成字符串渲染（[seq][ts][DIR] text）。"""
+    j = get("/api/module-serial/sessions/%s/logs?after=%d" % (session_id, after), timeout=timeout)
+    lines = j.get("lines") or []
+    norm = []
+    for l in lines:
+        if isinstance(l, dict):
+            norm.append("[%s][%s][%s] %s" % (l.get("seq"), l.get("ts"), l.get("dir"),
+                                             str(l.get("text") or "").replace("\r", "")))
+        else:
+            norm.append(str(l))
+    return norm, j.get("last_seq"), j
+
+
+def _strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+
+def _rx_lines(lines):
+    """从日志行里抽 [RX] 回显（命令输出与业务日志混排，后续按关键字再筛）。"""
+    out_lines = []
+    for raw in lines:
+        if "[RX]" not in raw:
+            continue
+        out_lines.append(_strip_ansi(raw.split("[RX]", 1)[1]).replace("\r", "").strip())
+    return out_lines
+
+
+def cmd_session_send(ctx, args):
+    t0 = time.time()
+    module = args.module
+    mapping = args.mapping or ("cco-main" if module == "cco" else "sta-main")
+    res = {"verdict": None, "mapping_id": mapping, "command": args.text}
+    sid, owned, err = _module_session_ensure(ctx, module, mapping)
+    if not sid:
+        res["verdict"] = "ensure_failed"
+        res["detail"] = err
+        res["hint"] = "409=串口占用（物理独占非 bug），等释放或换口；不硬抢"
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+    res["session_id"] = sid
+    res["session_owned"] = owned
+
+    # 记发送前的日志游标（增量读回显的起点；after=-1 是尾部快照不是增量）
+    _, last_seq, _ = _session_logs_tail(sid, after=-1)
+    mark = last_seq if isinstance(last_seq, int) else -1
+
+    j = _module_action(ctx, "send", session_id=sid, text=args.text, timeout=60)
+    env = _module_wait_job(j.get("job_id")) if j.get("job_id") else j
+    payload = (env.get("result") or {}).get("result") or env.get("result") or {}
+    sent_bytes = (payload.get("result") or {}).get("sent") if isinstance(payload.get("result"), dict) else payload.get("sent")
+    res["sent_bytes"] = sent_bytes
+    if env.get("job_state") not in ("succeeded", "running"):
+        res["verdict"] = "send_failed"
+        res["detail"] = mask(env)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+
+    # 等回显：轮询增量日志直到出现新 RX 行或超时（send 响应只有字节数，回显在日志里）。
+    # 回显判定要认"非业务日志行"——持续打印的模块日志（mac_recv_task/aps_mclt…）也是 [RX]，
+    # 全算回显会把业务日志误当命令应答（实机 2026-11-27 教训：STA beacon 流把 echo 判成 ok）。
+    # 模块业务日志的统一特征：行内有 " | info |" / " | warn |" 源码定位（seq | level | file.c (line)| …）。
+    _NOISE = re.compile(r"\d{4,} \| (info|warn|error|debug) \||\.c \(\d+\)|\.h \(\d+\)")
+    echo_lines = []
+    raw_new_lines = []
+    deadline = time.time() + args.wait_echo
+    time.sleep(min(1.0, args.wait_echo))
+    quiet_rounds = 0
+    while time.time() < deadline:
+        lines, seq, _ = _session_logs_tail(sid, after=mark)
+        if isinstance(seq, int) and seq > mark:
+            fresh = [l for l in lines if "[RX]" in l]
+            raw_new_lines.extend(_rx_lines(fresh))
+            mark = seq
+            new_echo = [l for l in _rx_lines(fresh) if not _NOISE.search(l)]
+            if new_echo:
+                echo_lines.extend(new_echo)
+                quiet_rounds = 0
+            else:
+                quiet_rounds += 1
+            # 回显齐全（有新应答行且随后两轮无新应答）→ 提前收口
+            if echo_lines and quiet_rounds >= 2:
+                break
+        else:
+            time.sleep(0.8)
+    res["last_seq"] = mark
+    res["echo_lines"] = echo_lines
+    res["echo"] = "\n".join(echo_lines)
+    if not echo_lines:
+        res["verdict"] = "no_echo"
+        res["hint"] = ("等 %ds 无命令回显（窗内 %d 行业务日志已排除）：send 只回字节数、"
+                       "回显在会话日志里；无回显可能是纯日志口（reboot 打进哑口）或板子静默"
+                       "（先验电源/空行自证 shell，见 wb-flash 坑4）"
+                       % (args.wait_echo, len(raw_new_lines)))
+    else:
+        res["verdict"] = "echo_ok"
+    if not args.keep_session and owned:
+        st = _module_action(ctx, "stop", session_id=sid)
+        env2 = _module_wait_job(st.get("job_id")) if st.get("job_id") else st
+        if env2.get("job_state") not in ("succeeded", "running", "queued"):
+            st2 = _module_action(ctx, "stop", session_id=sid, force=True)
+            env2 = _module_wait_job(st2.get("job_id")) if st2.get("job_id") else st2
+        res["session_stop"] = "ok" if env2.get("job_state") in ("succeeded", "running", "queued") else "check-manually"
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    ctx["exit"] = 0 if res["verdict"] == "echo_ok" else 1
+
+
+def cmd_session_log(ctx, args):
+    sid = args.session_id
+    if not sid:
+        module = args.module
+        mapping = args.mapping or ("cco-main" if module == "cco" else "sta-main")
+        sid, owned, err = _module_session_ensure(ctx, module, mapping)
+        if not sid:
+            print("❌ ensure 失败: %s" % json.dumps(err, ensure_ascii=False)[:300], file=sys.stderr)
+            ctx["exit"] = 1
+            return
+    lines, seq, raw = _session_logs_tail(sid, after=-1)
+    out(ctx, "session=%s last_seq=%s 本轮返回 %d 行（after=-1 是尾部快照；增量请回传该 last_seq）"
+        % (sid, seq, len(lines)))
+    shown = lines[-args.tail:] if args.tail else lines
+    for l in shown:
+        out(ctx, "  %s" % l[:400])
+    if args.grep:
+        out(ctx, "—— grep 过滤（本地再筛，不另发请求）——")
+        pat = re.compile(args.grep, re.IGNORECASE)
+        hits = [l for l in lines if pat.search(l)]
+        out(ctx, "命中 %d 行" % len(hits))
+        for l in hits[-args.tail:]:
+            out(ctx, "  %s" % l[:400])
+
+
+# 板身份识别（wb-serial §2.5，判据表固化）：version/fcversion 两端都有；
+# temperature 行只在 v7 分支编译 → 固件分支代理判据（v2/v7 不能互升）。
+_FIELD_PATTERNS = {
+    "software": re.compile(r"Software\s*:\s*(\S+)"),
+    "build_time": re.compile(r"Build time\s*:\s*(.+?)\s*$", re.MULTILINE),
+    "hardware": re.compile(r"Hardware\s*:\s*(\S+)"),
+    "hversion": re.compile(r"hversion\s*:\s*([0-9a-fA-F]+)"),
+    "sversion": re.compile(r"(?<!fc )sversion\s*:\s*([0-9a-fA-F]+)"),
+    "ver_date": re.compile(r"(?<!fc )ver_date\s*:\s*((?:\d{2}|\d{4})-\d{1,2}-\d{1,2})"),
+    "diqu_mode": re.compile(r"diqu mode\s*:\s*([0-9a-fA-F]+)"),
+    "diqu_name": re.compile(r"diqu name\s*:\s*(\S+)"),
+    "fc_sversion": re.compile(r"fc sversion\s*:\s*([0-9a-fA-F]+)"),
+    "fc_ver_date": re.compile(r"fc ver[\s_]*date\s*:\s*(\d{4}-\d{1,2}-\d{1,2})"),
+    "temperature": re.compile(r"temperature\s*:\s*(-?\d+)"),
+}
+
+
+def _normalise_date(value):
+    y, m, d = value.split("-")
+    if len(y) == 2:
+        y = "20" + y
+    return "%s-%d-%d" % (y, int(m), int(d))
+
+
+def _parse_identity(lines):
+    joined = "\n".join(lines)
+    result = {}
+    for name, pat in _FIELD_PATTERNS.items():
+        m = pat.search(joined)
+        if not m:
+            continue
+        v = m.group(1).strip()
+        if name in ("ver_date", "fc_ver_date"):
+            try:
+                v = _normalise_date(v)
+            except ValueError:
+                pass
+        result[name] = v
+    result["firmware_branch"] = "v7" if "temperature" in result else "v2"
+    result["hardware_generation_inferred"] = result["firmware_branch"]
+    result["inference_basis"] = (
+        "fcversion 输出了 temperature 行（该行仅存在于 #if defined(VENUS_V7) 分支）"
+        if "temperature" in result
+        else "fcversion 未输出 temperature 行（v2 分支不编入该行）"
+    ) + "；v2/v7 固件不能互升，固件分支可作硬件代次的代理判据"
+    return result
+
+
+def _find_session_log_file(root, mapping):
+    """按 mapping_id 筛本模块自己的会话日志（全局取最新会读到别的板子——beacon 刷 mtime）。"""
+    d = os.path.join(root, "data", "logs", "模块")
+    best = None
+    for dirpath, _dirs, files in os.walk(d):
+        for f in files:
+            if f.endswith(".log") and ("[%s-" % mapping) in f:
+                p = os.path.join(dirpath, f)
+                if best is None or os.path.getmtime(p) > os.path.getmtime(best):
+                    best = p
+    return best
+
+
+def cmd_session_identify(ctx, args):
+    res = {"verdict": None, "mapping_id": args.mapping}
+    ok, port, verify = _preflight_port(args.mapping, no_open=True)
+    if not ok:
+        res["verdict"] = "port_unusable"
+        res["errors"] = (port or {}).get("errors")
+        res["hint"] = "目标口不可过线，先修桥别硬开"
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+    module = "cco" if args.mapping.startswith("cco") else "sta"
+    sid, owned, err = _module_session_ensure(ctx, module, args.mapping)
+    if not sid:
+        res["verdict"] = "ensure_failed"
+        res["detail"] = err
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+    res["session_id"] = sid
+    res["session_owned"] = owned
+    try:
+        for cmd_txt in ("version", "fcversion"):
+            _module_action(ctx, "send", session_id=sid, text=cmd_txt)
+            time.sleep(3.0)  # 回显落在会话日志；实测 1s 内多半回，3s 稳妥
+        root = workbench_root()
+        log_path = _find_session_log_file(root, args.mapping) if root else None
+        if not log_path:
+            res["verdict"] = "no_log"
+            res["hint"] = "找不到 %s 的会话日志（WORKBENCH_ROOT 未解析？）" % args.mapping
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            ctx["exit"] = 1
+            return
+        res["log"] = log_path
+        lines, _seq, _raw = _session_logs_tail(sid, after=-1)
+        identity = _parse_identity(_rx_lines(lines))
+        identity["mapping_id"] = args.mapping
+        identity["session_id"] = sid
+        identity["log"] = log_path
+        res["identity"] = identity
+        if not identity.get("software") and not identity.get("sversion"):
+            res["verdict"] = "no_echo"
+            res["hint"] = ("没抓到 version 回显：控制台可能不可交互（纯日志口）。"
+                           "先发空行自证 shell（有提示符回显）再重试；多次仍哑 → 别急着定性，"
+                           "同口同件一败一成有先例（wb-flash 坑4）")
+        else:
+            res["verdict"] = "identified"
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 0 if res["verdict"] == "identified" else 1
+    finally:
+        if owned and not args.keep_session:
+            st = _module_action(ctx, "stop", session_id=sid)
+            env2 = _module_wait_job(st.get("job_id")) if st.get("job_id") else st
+            if env2.get("job_state") not in ("succeeded", "running", "queued"):
+                _module_action(ctx, "stop", session_id=sid, force=True)
+
+
+def cmd_session_stop(ctx, args):
+    st = _module_action(ctx, "stop", session_id=args.session_id, force=False)
+    env = _module_wait_job(st.get("job_id")) if st.get("job_id") else st
+    ok_state = env.get("job_state") in ("succeeded", "running", "queued")
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask({"verdict": "ok" if ok_state else "need_force",
+                                  "job_state": env.get("job_state")}), ensure_ascii=False))
+        ctx["exit"] = 0 if ok_state else 1
+        return
+    if ok_state:
+        out(ctx, "✅ stop 已受理（v2 stop job 可能停在 waiting/running——已知不收敛点，"
+                 "以物理串口是否释放为准：verify 里该口 in_use=false + open_ok=true）")
+        ctx["exit"] = 0
+        return
+    out(ctx, "❌ 普通 stop 未过（%s）：%s" % (env.get("job_state"),
+                                             json.dumps(mask(env), ensure_ascii=False)[:200]))
+    out(ctx, "   409「会话仍有活动观察任务」：先查活动观察；历史残留观察挡路时直接 --force（多次先例）")
+    ctx["exit"] = 1
+
+
+# ---------------------------------------------------------------- wb listener（侦听台域，wb-listener 固化）
+#
+# 判据来源（wb-listener/SKILL.md，脚本化前原文小节）：
+#   §2 建索引：入口是 /api/listener/logs/open（8790 网关路径）；/api/logs/open 是子应用内部裸路径，
+#      经网关 404——CLI 只用对的那个。202 异步 → 轮询 logs/status 到完成。
+#   §2.1 可索引性：帧数=0 且 text_count>0 → 该文件不含 7E 帧，帧索引不适用（别怀疑数据）；
+#      CCO 模块文本日志建出来必然 帧数≈0。
+#   §3.1 帧分页：limit 1–500；游标 after_id=上一页最后一条 frame_id（不是 offset 累加）。
+#   §0/§6 互斥与红线：串口采集中建索引 409（先 listener/stop）；索引库只读；用完即停。
+#   §3.2 断跳追踪：202 → 轮询 → result.report；msg_seq 匹配的是业务头物化值，
+#      与页面展示的 MAC 层 Msdu_seq 不同源——照页面值查必 0 命中，默认留空聚合。
+
+LISTENER_V1 = "/api/ai/v1/listener"
+
+
+def _listener_headers():
+    h = {"Content-Type": "application/json"}
+    tok = _token()
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    return h
+
+
+def listener_req(method, path, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE + path, data=data, method=method,
+                               headers=_listener_headers())
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode())
+        except Exception:
+            payload = {"detail": str(e)}
+        payload.setdefault("http_error", e.code)
+        return payload
+    except Exception as e:
+        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, e), 3)
+
+
+def cmd_listener_index(ctx, args):
+    """对任意可读路径建索引（离线排查标准入口），轮询到完成并给可索引性判定。"""
+    path = os.path.abspath(os.path.expanduser(args.path))
+    if not os.path.isfile(path):
+        raise WbError("usage", "日志文件不存在: %s" % path, 2)
+    j = post("/api/listener/logs/open", {"path": path}, timeout=60)  # 网关路径；裸路径经 8790 会 404
+    if j.get("http_error"):
+        out(ctx, "❌ 建索引受理失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        if j.get("http_error") == 409:
+            out(ctx, "   409 串口采集中互斥：先 wb listener stop（或 POST /api/ai/v1/listener/stop）再建索引")
+        ctx["exit"] = 1
+        return
+    if not ctx.get("json"):
+        out(ctx, "⏳ 已受理，轮询到完成…")
+    deadline = time.time() + args.timeout
+    while True:
+        st = get("/api/listener/logs/status", timeout=30)
+        state = st.get("state")
+        # 实机状态机：idle(未开始) → completed(完成) / error；completed 即终态
+        if state in ("idle", "completed", "error") or time.time() >= deadline:
+            break
+        time.sleep(1.0)
+    idx = st.get("index_id")
+    res = {"index_id": idx, "state": state,
+           "frames": st.get("frame_count"), "lines": st.get("line_count"),
+           "text_lines": st.get("text_count"), "untimed_frames": st.get("untimed_count"),
+           "error_count": st.get("error_count"), "source_path": st.get("source_path"),
+           "progress": st.get("progress")}
+    if ctx.get("json"):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        out(ctx, "✅ 索引完成 index_id=%s state=%s" % (idx, state))
+        out(ctx, "   帧数=%s 总行数=%s 非帧文本行=%s 无时钟帧=%s 解析错误帧=%s"
+            % (st.get("frame_count"), st.get("line_count"), st.get("text_count"),
+               st.get("untimed_count"), st.get("error_count")))
+        frames = st.get("frame_count") or 0
+        text = st.get("text_count") or 0
+        if frames == 0 and text > 0:
+            out(ctx, "   ⚠️ 帧数=0 且全是文本行：该文件不含成对 7E 帧，帧索引不适用（别怀疑数据坏了；"
+                     "CCO 模块文本日志就是这种，按关键字翻用 grep/离线脚本）")
+        elif frames == 0:
+            out(ctx, "   ⚠️ 帧数=0：检查文件是不是空采集")
+        elif text:
+            out(ctx, "   注：另有 %d 条非帧文本行未入索引（正常，不影响帧查询）" % text)
+        out(ctx, "   下一步: wb listener frames --index %s [--nid …] [--start 10:00 --end 10:10]" % idx)
+    if state == "error":
+        ctx["exit"] = 1
+    return res
+
+
+def cmd_listener_indexes(ctx, args):
+    j = listener_req("GET", LISTENER_V1 + "/indexes", timeout=30)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ %s: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        if j.get("http_error") == 401:
+            out(ctx, "   v1 业务端点即使 local_full 也要 Bearer（wb-base §2.3）：export WORKBENCH_AI_TOKEN 或 wb auth")
+        ctx["exit"] = 1
+        return
+    idxs = j.get("indexes") or j.get("items") or j if isinstance(j, list) else j.get("indexes") or []
+    if isinstance(j, dict) and j.get("indexes"):
+        idxs = j["indexes"]
+    out(ctx, "%d 个索引" % len(idxs))
+    for i in idxs[:args.limit]:
+        if isinstance(i, dict):
+            out(ctx, "  %s  frames=%s  %s" % (i.get("index_id") or i.get("id"),
+                                              i.get("frame_count"), i.get("source_path") or i.get("path") or ""))
+        else:
+            out(ctx, "  %s" % i)
+
+
+def cmd_listener_frames(ctx, args):
+    if not args.index:
+        raise WbError("usage", "缺 --index（不知道 index_id 时先 wb listener indexes 列出）", 2)
+    qs = ["limit=%d" % min(500, max(1, args.limit))]
+    if args.offset is not None:
+        qs.append("offset=%d" % args.offset)
+    for k, v in (("nid", args.nid), ("query", args.query), ("after_id", args.after_id)):
+        if v:
+            qs.append("%s=%s" % (k, v))
+    if args.start:
+        qs.append("start_time=%s" % args.start)
+    if args.end:
+        qs.append("end_time=%s" % args.end)
+    j = listener_req("GET", "%s/indexes/%s/frames?%s" % (LISTENER_V1, args.index, "&".join(qs)), timeout=60)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ 帧查询失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        if j.get("http_error") == 401:
+            out(ctx, "   v1 业务端点即使 local_full 也要 Bearer（wb-base §2.3）")
+        ctx["exit"] = 1
+        return
+    items = j.get("frames") or j.get("items") or j.get("entries") or []
+    total = j.get("total") or len(items)
+    out(ctx, "✅ %d 条（命中合计 %s）" % (len(items), total))
+    for f in items:
+        if not isinstance(f, dict):
+            out(ctx, "  %s" % str(f)[:300])
+            continue
+        # 实机行形状：frame_id/sequence/log_time/byte_length/summary(+深度解析字段随 parse_backend)
+        out(ctx, "  [%s] id=%s len=%s%s"
+            % (f.get("log_time"), f.get("frame_id"), f.get("byte_length"),
+               (" nid=%s" % (f.get("NID") or f.get("nid"))) if (f.get("NID") or f.get("nid")) else ""))
+        sm = str(f.get("summary") or "")[:220]
+        if sm:
+            out(ctx, "      %s" % sm)
+        if f.get("parse_error") and f.get("parse_error") not in ("None", "none", ""):
+            out(ctx, "      ⚠️ parse_error=%s" % str(f.get("parse_error"))[:120])
+    hint = None
+    if items and isinstance(items[-1], dict):
+        hint = items[-1].get("frame_id")
+    cursor = j.get("after_id") or hint
+    if (j.get("has_more") or (total and len(items) < total and items)) and cursor:
+        out(ctx, "   翻页: --after-id %s（游标=响应 after_id 或上一页最后一条 frame_id；limit 上限 500）" % cursor)
+
+
+def cmd_listener_trace(ctx, args):
+    """断跳追踪：一轮业务（如并发抄表 0003）从发出→ACK/响应→接收，断在哪一跳。
+    实机（2026-11-27）：受理回 operation 信封（operation_id/state），结果在其 result.report；
+    轮询用 GET /api/ai/v1/operations/{id}（wait 端点回空 result，用快照端点）。"""
+    feature = {"app_id": args.app_id}
+    if args.msg_seq:
+        feature["msg_seq"] = args.msg_seq
+    if args.nid:
+        feature["nid"] = args.nid
+    if args.dst_tei:
+        feature["dst_tei"] = args.dst_tei
+    if args.frm_type:
+        feature["frm_type"] = args.frm_type
+    if args.raw_contains:
+        feature["app_raw_contains"] = args.raw_contains
+    body = {"scope": args.scope, "feature": feature}
+    if args.live:
+        body["window"] = {"mode": "live"}
+    else:
+        if not (args.start and args.end):
+            raise WbError("usage", "回放模式要 --start/--end（HH:MM:SS）；只盯新帧用 --live", 2)
+        body["window"] = {"mode": "time_range", "start_time": args.start, "end_time": args.end}
+    j = listener_req("POST", LISTENER_V1 + "/traces", body, timeout=60)
+    if j.get("http_error"):
+        out(ctx, "❌ 追踪受理失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        if j.get("http_error") == 422:
+            out(ctx, "   422：scope=flow 必须给 --msg-seq（且取值来自单帧详情 feature_hint，"
+                     "不是页面展示的 MAC 层 Msdu_seq——照页面值查必 0 命中）")
+        ctx["exit"] = 1
+        return
+    op_id = j.get("operation_id") or j.get("trace_id")
+    trace_id = j.get("trace_id")
+    if not ctx.get("json"):
+        out(ctx, "⏳ operation=%s 已受理（state=%s），轮询到终态…" % (op_id, j.get("state")))
+    deadline = time.time() + args.timeout
+    report = None
+    while time.time() < deadline:
+        t = get("/api/ai/v1/operations/%s" % op_id, timeout=30) if op_id else {}
+        state = t.get("state")
+        res = t.get("result") or {}
+        rep = None
+        if isinstance(res, dict):
+            rep = res.get("report")
+            if not rep and isinstance(res.get("result"), dict):
+                rep = res["result"].get("report")
+        if rep:
+            report = rep
+            trace_id = trace_id or rep.get("trace_id")
+            break
+        if state in ("error", "failed"):
+            out(ctx, "❌ 追踪失败: %s" % json.dumps(mask(t), ensure_ascii=False)[:400])
+            ctx["exit"] = 1
+            return
+        time.sleep(1.5)
+    if report is None:
+        out(ctx, "⏱ 等待超时仍未出报告（live 模式等新帧可能超窗）：再等或缩小时间窗；"
+                 "句柄 id=%s 可手工查" % (trace_id or op_id))
+        ctx["exit"] = 1
+        return
+    summary = report.get("summary") or {}
+    rounds = report.get("rounds") or []
+    if ctx.get("json"):
+        print(json.dumps(mask({"trace_id": trace_id, "summary": summary, "report": report}),
+                         ensure_ascii=False, indent=2))
+        ctx["exit"] = 0
+        return
+    out(ctx, "✅ 断跳报告（app_id=%s scope=%s trace_id=%s）" % (args.app_id, args.scope, trace_id))
+    out(ctx, "  轮次=%s 表计=%s 全链=%s 无ACK=%s 无响应=%s 否认=%s 无确认=%s 坏帧=%s"
+        % (summary.get("rounds"), summary.get("meters"), summary.get("full_chain"),
+           summary.get("no_ack"), summary.get("no_response"), summary.get("denied"),
+           summary.get("no_confirm"), summary.get("bad_frames")))
+    if not rounds:
+        out(ctx, "  时间窗内没有匹配该特征的轮次（0 轮次）：换特征/扩窗，或先用 frames --query 找帧"
+                 "再从单帧详情 feature_hint 反推特征")
+    for r in rounds[:args.max_rounds]:
+        for fl in r.get("flows") or []:
+            chain = fl.get("chain") or fl.get("states") or fl
+            out(ctx, "  %s flow=%s → %s" % (r.get("cluster") or r.get("start_time") or "",
+                                            fl.get("key") or fl.get("nid") or "?",
+                                            json.dumps(chain, ensure_ascii=False)[:200]))
+        mt = r.get("meter_table") or {}
+        if mt:
+            out(ctx, "  表地址分类: ok=%s denied=%s missing=%s"
+                % (len(mt.get("ok") or []), len(mt.get("denied") or []), len(mt.get("missing") or [])))
+    out(ctx, "  完整报告 JSON: 加 --json 重跑；坏帧只计数不参与判定")
+
+
+def cmd_listener_stop(ctx, args):
+    j = listener_req("POST", LISTENER_V1 + "/stop", {"force": args.force}, timeout=60)
+    if ctx.get("json"):
+        print(json.dumps(mask(j), ensure_ascii=False, indent=2))
+        ctx["exit"] = 0 if not j.get("http_error") else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ stop 失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
+        ctx["exit"] = 1
+        return
+    out(ctx, "✅ 侦听台已停，串口释放（离线时 resource 回退 listener-main，窄授权两者都要有）")
+
+
 # ---------------------------------------------------------------- wb simcon（模拟集中器域，wb-simcon 固化）
 #
 # 判据来源（wb-simcon/SKILL.md，脚本化前原文小节）：
@@ -1310,6 +1896,28 @@ def build_parser():
     st.add_argument("--client-request-id")
     st.set_defaults(cmd_fn=cmd_session)
 
+    ss = ssub.add_parser("send", help="发控制台命令并等回显（回显在会话日志，send 只回字节数）")
+    ss.add_argument("module", choices=FLASH_HOSTS)
+    ss.add_argument("text", help="命令文本，如 version / fcversion / reboot")
+    ss.add_argument("--mapping", help="mapping_id（默认 cco→cco-main / sta→sta-main）")
+    ss.add_argument("--wait-echo", type=float, default=4.0,
+                    help="等回显秒数（默认 4s；回显落后于发送 2~3s）")
+    ss.add_argument("--keep-session", action="store_true", help="不释放会话（默认发完即停）")
+    ss.set_defaults(cmd_fn=cmd_session_send)
+
+    sl = ssub.add_parser("log", help="读模块会话日志（尾部快照/本地过滤；增量协议由脚本维护）")
+    sl.add_argument("--session-id", help="ms-xxxx；不给则 ensure 一个新会话")
+    sl.add_argument("--module", choices=FLASH_HOSTS, default="cco")
+    sl.add_argument("--mapping", help="mapping_id（配合 --module 自动 ensure）")
+    sl.add_argument("--grep", help="本地正则过滤命中行")
+    sl.add_argument("--tail", type=int, default=50)
+    sl.set_defaults(cmd_fn=cmd_session_log)
+
+    si = ssub.add_parser("identify", help="板身份识别（version/fcversion，不 reboot；固件分支代理判据）")
+    si.add_argument("--mapping", required=True, help="如 sta-main / cco-main")
+    si.add_argument("--keep-session", action="store_true", help="不释放会话")
+    si.set_defaults(cmd_fn=cmd_session_identify)
+
     s = sub.add_parser("flash", help="烧录")
     ssub = s.add_subparsers(dest="faction", required=True)
     f = ssub.add_parser("submit")
@@ -1416,6 +2024,48 @@ def build_parser():
 
     sc = ssub.add_parser("close", help="关 simcon 会话释放串口（僵尸会话兜底）")
     sc.set_defaults(cmd_fn=cmd_simcon_close)
+
+    s = sub.add_parser("listener", help="侦听台（建索引/查帧/断跳追踪；索引库只读）")
+    lsub = s.add_subparsers(dest="listener_action", required=True)
+
+    ls = lsub.add_parser("index", help="对任意可读 7E 日志建索引并轮询到完成（离线排查标准入口）")
+    ls.add_argument("path", help="日志绝对路径（无需拷贝进 data/logs/侦听台/）")
+    ls.add_argument("--timeout", type=int, default=300, help="轮询上限秒数")
+    ls.set_defaults(cmd_fn=cmd_listener_index)
+
+    ls = lsub.add_parser("indexes", help="列出现有索引")
+    ls.add_argument("--limit", type=int, default=20)
+    ls.set_defaults(cmd_fn=cmd_listener_indexes)
+
+    ls = lsub.add_parser("frames", help="查已解析帧（分页/按 nid/时间窗/关键字；游标 after_id）")
+    ls.add_argument("--index", required=True, help="index_id（wb listener indexes 可列）")
+    ls.add_argument("--nid", help="节点地址过滤")
+    ls.add_argument("--query", help="关键字过滤")
+    ls.add_argument("--start", help="开始时间 HH:MM:SS 或 HH:MM:SS.mmm")
+    ls.add_argument("--end", help="结束时间")
+    ls.add_argument("--offset", type=int, default=None)
+    ls.add_argument("--after-id", dest="after_id", help="游标翻页（上一页最后一条 frame_id）")
+    ls.add_argument("--limit", type=int, default=50)
+    ls.set_defaults(cmd_fn=cmd_listener_frames)
+
+    ls = lsub.add_parser("trace", help="断跳追踪：一轮业务 S1 发出→S2 ACK/响应→S3 接收，断在哪一跳")
+    ls.add_argument("--app-id", required=True, help="业务特征必填：0003 并发抄表 / 0001 单表 / 00A1 / 0020 / 0008")
+    ls.add_argument("--start", help="回放时间窗起 HH:MM:SS")
+    ls.add_argument("--end", help="回放时间窗止")
+    ls.add_argument("--live", action="store_true", help="只盯注册之后的新帧（不给 --start/--end 时用）")
+    ls.add_argument("--scope", choices=["flow", "round", "campaign"], default="round")
+    ls.add_argument("--msg-seq", dest="msg_seq", help="业务头报文序号（scope=flow 必给；取值来自单帧详情 feature_hint，不是页面 MAC 层 Msdu_seq）")
+    ls.add_argument("--nid", help="节点地址")
+    ls.add_argument("--dst-tei", dest="dst_tei")
+    ls.add_argument("--frm-type", dest="frm_type")
+    ls.add_argument("--raw-contains", dest="raw_contains")
+    ls.add_argument("--timeout", type=int, default=60)
+    ls.add_argument("--max-rounds", type=int, default=10)
+    ls.set_defaults(cmd_fn=cmd_listener_trace)
+
+    ls = lsub.add_parser("stop", help="停止串口采集释放 listener 口（与建索引互斥）")
+    ls.add_argument("--force", action="store_true")
+    ls.set_defaults(cmd_fn=cmd_listener_stop)
     return p
 
 

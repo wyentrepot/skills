@@ -176,10 +176,12 @@ v2 把"查状态、并行观察、模块动作、验证、烧录、取证"收敛
 | `wb wait <job_id>` | 轮询 ≤30s 到终态；**失败自动归因**（①steps.reason → ②sent_hex 空=没发出去 → ③L1 → ④operations.json，即 §3.4 口径） |
 | `wb evidence <job_id> --level L1` | 三级证据读取 |
 | `wb simcon lease/build/step/verify/frames/store/close` | simcon 域全判据：mapping_id 显式、afn/fn 记法本地校验、build 预检先行、lease 闸门、两种 pass（matched/send_only）区分、240s 拆窗提示、僵尸会话 close 兜底——命令选型与输出判读见 `wb-simcon` |
+| `wb session send/log/identify` | 串口域：发命令按游标增量读回显（业务日志流不算回显）、日志尾部/grep 过滤、板身份识别（version/fcversion 不重启，v2/v7 分支代理判据）——判读见 `wb-serial` |
+| `wb listener index/indexes/frames/trace/stop` | 侦听台域：任意路径建索引+可索引性判定（网关入口/互斥 409 固化）、帧分页游标、断跳追踪（operation 信封轮询）——判读见 `wb-listener` |
 
 - 环境变量：`WORKBENCH_BASE`（默认 8790）、`WORKBENCH_AI_ADMIN_KEY`、`WORKBENCH_AI_TOKEN`、`WORKBENCH_ROOT`（解析序同 §1.1）。
 - 退出码：0 成功；1 判定不过/任务失败；2 用法错误；3 连不上/缺配置（提示指向对应节）。
-- 冒烟测试：`python3 scripts/test_wb.py`（内置模拟工作台，36 例覆盖 preflight usable 判定/会话 409/幂等键/失败归因/token 遮蔽/`flash run` 全链/simcon 全判定路径：记法校验、lease 闸门、两种 pass、task 包裹、entries 信封）。
+- 冒烟测试：`python3 scripts/test_wb.py`（内置模拟工作台，47 例覆盖 preflight usable 判定/会话 409/幂等键/失败归因/token 遮蔽/`flash run` 全链/simcon 全判定路径/串口回显与游标/板身份解析/建索引互斥/帧游标/断跳报告）。
 
 ### §3.1 让工作台报一次能力清单与源健康
 
