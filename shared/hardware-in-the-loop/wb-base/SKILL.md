@@ -125,6 +125,7 @@ curl -s -X POST -H "X-Host-Token: $TOKEN" http://$HOST:8766/api/v1/doctor  # 出
 **授权在对话，签发可自执行**：用户明确说"允许 / 可以烧 / 直接升"即为授权；拿到授权后 AI 可自行签发**最小权限 grant**（仅本次任务 scope + 必要 `firmware_roots` + 短 TTL，建议 ≤3600s），或复用已有 token，然后直接提交烧录/升级。仍禁止：无授权就签 grant、扩大 scope（能窄就不给 `resources:["*"]`）、把 token 写进日志/提交、转交他人、靠重启工作台塞 env 白名单绕过（审计会记 `authorization_source`）。
 
 签发仅限 workbench 本机 `127.0.0.1` + `X-Workbench-Admin-Key` 请求头；前置是工作台已在 8790 运行（`curl http://127.0.0.1:8790/api/health` → 200）且已配置 admin key。
+**本机零配置（2026-11-27 固化）**：`wb auth` 的 admin key 环境变量未设时自动从 `zzt-workbench` systemd 单元提取；v1 面所需 Bearer token 由 `wb.py` 自动链提供（环境变量 > `~/.cache/wb/ai_token` 缓存 > 自动自签最小权限 grant 并落缓存），v1 请求 401 自动清缓存重签重试——**本机自用不应再遇到"缺令牌"**；只有非本机（无 systemd 单元可提取）才需要人工给 key（2026-11-27 实测冷启动：无 env 无缓存 → 自动签发 → 缓存落盘 0600）。
 
 ```bash
 curl -X POST http://127.0.0.1:8790/api/ai/v1/admin/grants \

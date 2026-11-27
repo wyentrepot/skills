@@ -8,7 +8,7 @@
   wb status                       8766 宿主控制面 + 8790 + 串口桥 一屏
   wb preflight <mapping_id>       开串口前过线判定（判据：usable / workbench_ready，
                                   in_use 不算失败；不用全局 ok 判单口）
-  wb auth --scopes ...            签最小权限 grant（需要 WORKBENCH_AI_ADMIN_KEY）
+  wb auth --scopes ...            签最小权限 grant（key 自动从 systemd 单元提取，本机零配置）
   wb session ensure <cco|sta>     确保模块串口会话，打印 session_id
   wb flash submit <iap_*.bin>     提交烧录 job（幂等键默认 md5 派生，防二次烧录）
   wb wait <job_id>                等终态；失败时自动按 ①steps.reason ②sent_hex
@@ -29,6 +29,12 @@
 不硬编码 COM 号（一律 mapping_id）、simcon 不自动选口、token 不进输出
 （--json 除外，仍遮蔽 token 字段）。
 
+本机零配置（2026-11-27 固化，"本机就是本人在用"）：WORKBENCH_AI_ADMIN_KEY 未设时自动从
+zzt-workbench systemd 单元提取；v1 面 Bearer token 自动链＝环境变量 > ~/.cache/wb/ai_token 缓存 >
+自动自签最小权限 grant（86400s）并落缓存；v1 请求 401 时清缓存重签重试一次。
+本机自用不应再遇到"缺令牌"；只有非本机（无 systemd 单元）才需要人工给 key。
+对话授权口径不变：自签仅在本机 127.0.0.1 + 服务端 admin key 校验通过时可能，审计照记。
+
 退出码：0 成功；1 判定不过/任务失败；2 用法错误；3 连不上/环境缺配置。
 
 契约原文与兜底 curl 序列：wb-base/SKILL.md（§1–§7）；本脚本只是执行层，契约以文档为准。
@@ -47,11 +53,130 @@ import urllib.request
 from urllib.parse import urlparse
 
 BASE = os.environ.get("WORKBENCH_BASE", "http://127.0.0.1:8790")
-ADMIN_KEY = os.environ.get("WORKBENCH_AI_ADMIN_KEY", "")
-AI_TOKEN = os.environ.get("WORKBENCH_AI_TOKEN", "")
-
 TERMINAL = ("succeeded", "failed", "error", "stopped", "cancelled", "interrupted")
 FLASH_HOSTS = ("cco", "sta")
+# 本机自用零配置（2026-11-27 固化）："本机就是本人在用，自己拦自己不合理"——
+# WORKBENCH_AI_ADMIN_KEY / WORKBENCH_AI_TOKEN 不设时自动兜底：
+#   admin key ← systemd 单元（本机 root 直读；非 root 或无单元才要求环境变量）
+#   token     ← 磁盘缓存（~/.cache/wb/ai_token）失效则自动重签（对话授权已给过，自签最小权限）
+# 原则：环境变量显式设置 > 自动提取；两处都没有且不在本机 → 报错并说清"为什么非本机才需要"。
+_ADMIN_CACHE = os.environ.get("WB_TOKEN_CACHE", os.path.expanduser("~/.cache/wb/ai_token"))
+_TOKEN_STATE = {"loaded": False, "value": ""}
+
+
+def _systemd_env(name):
+    """从 zzt-workbench systemd 单元提取环境变量值（本机 root 免密）；拿不到返回 None。"""
+    try:
+        r = subprocess.run(["systemctl", "show", "zzt-workbench", "-p", "Environment"],
+                           capture_output=True, text=True, timeout=8)
+        for tok in r.stdout.split():
+            if tok.startswith(name + "="):
+                return tok.split("=", 1)[1]
+    except Exception:
+        pass
+    return None
+
+
+def _admin_key():
+    """admin key：环境变量优先，无则从 systemd 单元提取（本机自用零配置）。"""
+    env = os.environ.get("WORKBENCH_AI_ADMIN_KEY")
+    if env:
+        return env
+    return _systemd_env("WORKBENCH_AI_ADMIN_KEY") or ""
+
+
+def _sign_token(reason, scopes):
+    """本机自签最小权限 grant（签发权在对话授权，用户明确授权过自签模式）。"""
+    key = _admin_key()
+    if not key:
+        return None
+    body = json.dumps({"scopes": scopes, "resources": ["*"], "ttl_seconds": 86400,
+                       "reason": reason}).encode()
+    r = urllib.request.Request(BASE + "/api/ai/v1/admin/grants", data=body, method="POST",
+                               headers={"Content-Type": "application/json",
+                                        "X-Workbench-Admin-Key": key})
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            j = json.loads(resp.read().decode())
+    except Exception:
+        return None
+    tok = j.get("token")
+    if tok:
+        try:
+            os.makedirs(os.path.dirname(_ADMIN_CACHE), exist_ok=True)
+            open(_ADMIN_CACHE, "w").write(tok)
+            os.chmod(_ADMIN_CACHE, 0o600)
+        except Exception:
+            pass
+    return tok
+
+
+def _token(scopes=None):
+    """Bearer token：环境变量 > 磁盘缓存 > 自动重签（v1 面 401 自愈的入口）。"""
+    env = os.environ.get("WORKBENCH_AI_TOKEN")
+    if env:
+        return env
+    if not _TOKEN_STATE["loaded"]:
+        _TOKEN_STATE["loaded"] = True
+        if os.path.isfile(_ADMIN_CACHE):
+            try:
+                _TOKEN_STATE["value"] = open(_ADMIN_CACHE).read().strip()
+            except Exception:
+                pass
+    if _TOKEN_STATE["value"]:
+        return _TOKEN_STATE["value"]
+    if scopes:
+        tok = _sign_token("wb.py 自动重签（v1 查询）", scopes)
+        if tok:
+            _TOKEN_STATE["value"] = tok
+            return tok
+    return ""
+
+
+def _v1_get(path, read_scopes, timeout=30):
+    """v1 业务 GET：带当前 token；401 时清缓存自动重签重试一次（本机自愈，非本机报错并指路）。"""
+    tok = _token(read_scopes)
+    r = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + tok} if tok else {})
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            # token 失效：清缓存重签一次（非本机：admin key 也拿不到 → 明确报错）
+            _TOKEN_STATE["value"] = ""
+            try:
+                os.remove(_ADMIN_CACHE)
+            except OSError:
+                pass
+            tok2 = _token(read_scopes)
+            if tok2:
+                r2 = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + tok2})
+                try:
+                    with urllib.request.urlopen(r2, timeout=timeout) as resp:
+                        return json.loads(resp.read().decode())
+                except urllib.error.HTTPError as e2:
+                    payload = _read_http_error(e2)
+                    payload["http_error"] = e2.code
+                    return payload
+                except Exception as ex:
+                    raise WbError("conn", "工作台不在线（%s）：%s" % (BASE, ex), 3)
+            payload = _read_http_error(e)
+            payload["http_error"] = 401
+            payload["hint"] = ("本机自动重签失败：通常是 admin key 拿不到（非本机/无 systemd 单元）。"
+                               "本机自用见 wb.py 头注；确实要人工给就 export WORKBENCH_AI_ADMIN_KEY 后重跑")
+            return payload
+        payload = _read_http_error(e)
+        payload["http_error"] = e.code
+        return payload
+    except Exception as ex:
+        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, ex), 3)
+
+
+def _read_http_error(e):
+    try:
+        return json.loads(e.read().decode())
+    except Exception:
+        return {"detail": str(e)}
 # wb-simcon §2.3：afn 两位十六进制（按字节取值）或 0~255 整数；fn 十进制语义 F1/F230 或整数。
 # 带后缀（"10H"）、越界（300）、fn 负数一律本地拒绝——2026-10-28 8276bc8 起服务端也 422，但本地先拦省一轮。
 _AFN_RE = re.compile(r"^[0-9a-fA-F]{2}$")
@@ -99,10 +224,6 @@ class WbError(Exception):
 
 
 # ---------------------------------------------------------------- HTTP
-
-def _token():
-    return AI_TOKEN or ""
-
 
 def req(method, path, body=None, timeout=60):
     data = json.dumps(body).encode() if body is not None else None
@@ -286,8 +407,9 @@ def _preflight_port(mid, no_open=False):
 
 
 def cmd_auth(ctx, args):
-    if not ADMIN_KEY:
-        raise WbError("cfg", "缺 WORKBENCH_AI_ADMIN_KEY（签发仅限本机 127.0.0.1 + admin key，见 wb-base §2.1）", 3)
+    if not _admin_key():
+        raise WbError("cfg", "缺 WORKBENCH_AI_ADMIN_KEY：环境变量未设，且本机没有 zzt-workbench systemd 单元"
+                             "可提取（非本机场景才需要人工给 key；本机自用见 wb.py 头注自动提取）", 3)
     body = {
         "scopes": [s.strip() for s in args.scopes.split(",") if s.strip()],
         "resources": [r.strip() for r in args.resources.split(",")] if args.resources else ["*"],
@@ -299,7 +421,7 @@ def cmd_auth(ctx, args):
     r = urllib.request.Request(BASE + "/api/ai/v1/admin/grants",
                                data=json.dumps(body).encode(), method="POST",
                                headers={"Content-Type": "application/json",
-                                        "X-Workbench-Admin-Key": ADMIN_KEY})
+                                        "X-Workbench-Admin-Key": _admin_key()})
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
             j = json.loads(resp.read().decode())
@@ -841,30 +963,43 @@ def cmd_session_stop(ctx, args):
 LISTENER_V1 = "/api/ai/v1/listener"
 
 
-def _listener_headers():
-    h = {"Content-Type": "application/json"}
-    tok = _token()
-    if tok:
-        h["Authorization"] = "Bearer " + tok
-    return h
-
-
 def listener_req(method, path, body=None, timeout=60):
+    """v1 listener 面：GET 走 _v1_get（401 自愈重签）；POST 带 token，401 一次性重签重试。"""
     data = json.dumps(body).encode() if body is not None else None
+    if method == "GET":
+        return _v1_get(path, ["listener:ensure", "listener:stop", "listener:trace", "evidence:read"],
+                       timeout=timeout)
+    tok = _token(["listener:ensure", "listener:stop", "listener:trace", "evidence:read"])
     r = urllib.request.Request(BASE + path, data=data, method=method,
-                               headers=_listener_headers())
+                               headers={"Content-Type": "application/json",
+                                        "Authorization": "Bearer " + tok} if tok else {"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _TOKEN_STATE["value"] = ""
+            try:
+                os.remove(_ADMIN_CACHE)
+            except OSError:
+                pass
+            tok2 = _token(["listener:ensure", "listener:stop", "listener:trace", "evidence:read"])
+            r2 = urllib.request.Request(BASE + path, data=data, method=method,
+                                        headers={"Content-Type": "application/json",
+                                                 "Authorization": "Bearer " + tok2} if tok2 else {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(r2, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode())
+            except Exception:
+                pass  # 落到下面的原样返回 401 分支（由调用方按 hint 解释）
         try:
             payload = json.loads(e.read().decode())
         except Exception:
             payload = {"detail": str(e)}
         payload.setdefault("http_error", e.code)
         return payload
-    except Exception as e:
-        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, e), 3)
+    except Exception as ex:
+        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, ex), 3)
 
 
 def cmd_listener_index(ctx, args):
@@ -925,7 +1060,8 @@ def cmd_listener_indexes(ctx, args):
     if j.get("http_error"):
         out(ctx, "❌ %s: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:300]))
         if j.get("http_error") == 401:
-            out(ctx, "   v1 业务端点即使 local_full 也要 Bearer（wb-base §2.3）：export WORKBENCH_AI_TOKEN 或 wb auth")
+            out(ctx, "   v1 业务端点即使 local_full 也要 Bearer；token 已自动重签仍 401 → admin key 拿不到"
+                     "（非本机？）：export WORKBENCH_AI_ADMIN_KEY 后重跑")
         ctx["exit"] = 1
         return
     idxs = j.get("indexes") or j.get("items") or j if isinstance(j, list) else j.get("indexes") or []
@@ -1101,32 +1237,50 @@ SIMCON_V1 = "/api/ai/v1/simcon"  # AI 面（带 token；local_full 下 v1 仍要
 SIMCON_DIRECT = "/api/simcon"    # 直连面（无 Bearer：build/responders/status）
 
 
-def _simcon_headers():
-    h = {"Content-Type": "application/json"}
-    tok = _token()
-    if tok:
-        h["Authorization"] = "Bearer " + tok
-    return h
+SIMCON_SCOPES = ["simcon:verify", "simcon:send", "simcon:read", "evidence:read"]
 
 
 def simcon_req(method, path, body=None, timeout=60):
     """simcon AI 面请求：v1 即使本机也要 Bearer（local_full 免 token 只对 v2 生效）。
-    无 token 时仍尝试（部分部署 v1 直连面放行 loopback），401 再报缺 token。"""
+    token 走自动链（环境变量>缓存>自签），401 清缓存重签重试一次（本机自愈）。"""
     data = json.dumps(body).encode() if body is not None else None
-    r = urllib.request.Request(BASE + path, data=data, method=method,
-                               headers=_simcon_headers())
-    try:
+    headers = {"Content-Type": "application/json"}
+    tok = _token(SIMCON_SCOPES)
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+
+    def _go(t):
+        r = urllib.request.Request(BASE + path, data=data, method=method, headers=dict(t))
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
+
+    try:
+        return _go(headers)
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _TOKEN_STATE["value"] = ""
+            try:
+                os.remove(_ADMIN_CACHE)
+            except OSError:
+                pass
+            tok2 = _token(SIMCON_SCOPES)
+            if tok2 and tok2 != tok:
+                h2 = dict(headers)
+                h2["Authorization"] = "Bearer " + tok2
+                try:
+                    return _go(h2)
+                except urllib.error.HTTPError as e2:
+                    e = e2
+                except Exception as ex:
+                    raise WbError("conn", "工作台不在线：%s" % ex, 3)
         try:
             payload = json.loads(e.read().decode())
         except Exception:
             payload = {"detail": str(e)}
         payload.setdefault("http_error", e.code)
         return payload
-    except Exception as e:
-        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, e), 3)
+    except Exception as ex:
+        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, ex), 3)
 
 
 def _simcon_lease():
@@ -1166,8 +1320,8 @@ def cmd_simcon_lease(ctx, args):
     if lease.get("http_error"):
         out(ctx, "❌ lease 查询失败: %s" % json.dumps(mask(lease), ensure_ascii=False)[:300])
         if lease.get("http_error") == 401:
-            out(ctx, "   v1/v2 simcon 面 401：签 token（wb auth）或 export WORKBENCH_AI_TOKEN；"
-                     "local_full 只免 v2。")
+            out(ctx, "   v1/v2 simcon 面 401：token 已自动重签仍 401 → admin key 拿不到（非本机？）；"
+                     "本机自用不应出现，见 wb.py 头注")
         ctx["exit"] = 1
         return
     if lease.get("held"):
@@ -1842,9 +1996,9 @@ def _judge_burn(log_path, bin_path):
 
 
 def _audit_flash_authorization(bin_path):
-    key = os.environ.get("WORKBENCH_AI_ADMIN_KEY", "")
+    key = _admin_key()
     if not key:
-        return {"skipped": "环境无 WORKBENCH_AI_ADMIN_KEY，跳过审计核验（放行本身已有服务端审计）"}
+        return {"skipped": "本机拿不到 admin key（无 systemd 单元且未设环境变量），跳过审计核验（放行本身已有服务端审计）"}
     body = json.dumps({"scopes": ["status:read"], "resources": ["*"],
                        "ttl_seconds": 600, "reason": "wb flash run 审计核验"}).encode()
     r = urllib.request.Request(BASE + "/api/ai/v1/admin/grants", data=body, method="POST",

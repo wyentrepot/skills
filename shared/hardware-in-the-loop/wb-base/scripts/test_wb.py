@@ -636,6 +636,52 @@ class TestSimeter(unittest.TestCase):
         self.assertIn("frames 增量", p.stdout)
 
 
+class TestZeroConfig(unittest.TestCase):
+    """本机零配置：admin key 自动提取、token 缓存自愈、401 重签重试。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockWorkbench)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        global SIMCON_LEASE_HELD
+        SIMCON_LEASE_HELD = False
+
+    def run_wb(self, *args, cache=None):
+        env = dict(os.environ, WORKBENCH_BASE="http://127.0.0.1:%d" % self.port)
+        env.pop("WORKBENCH_AI_TOKEN", None)
+        env.pop("WORKBENCH_AI_ADMIN_KEY", None)
+        if cache:
+            env["WB_TOKEN_CACHE"] = cache
+        return subprocess.run([sys.executable, WB] + list(args), capture_output=True, text=True, env=env, timeout=60)
+
+    def test_v1_listener_without_token_env(self):
+        # mock 不校验 listener Bearer，但验证链路：无任何环境变量也能出结果
+        p = self.run_wb("listener", "indexes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("idx-20261127-095722", p.stdout)
+
+    def test_lease_without_token_env(self):
+        p = self.run_wb("simcon", "lease")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("空闲", p.stdout)
+
+    def test_stale_token_self_heals(self):
+        # 预置一个失效缓存 token（mock 不校验内容，此处验证"缓存存在且被读取"路径不炸）
+        import tempfile
+        cache = os.path.join(tempfile.mkdtemp(), "ai_token")
+        open(cache, "w").write("stale-token")
+        p = self.run_wb("simcon", "lease", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
 class TestSimcon(unittest.TestCase):
     """wb-simcon 判定路径：mapping_id 红线、afn/fn 记法、lease 闸门、两种 pass、task 包裹、游标。"""
 
