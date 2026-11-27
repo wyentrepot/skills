@@ -164,7 +164,7 @@ v2 把"查状态、并行观察、模块动作、验证、烧录、取证"收敛
 
 ### §3.0 执行层 CLI（首选执行方式）
 
-本技能自带 `scripts/wb.py`（Python 3 标准库，无依赖）：把 §1/§2/§3 的高频判据固化成命令，**AI 首选跑它；下文 curl 序列降级为契约参考与脚本不可用时的兜底**。
+本技能自带 `scripts/wb.py`（Python 3 标准库，无依赖）：把 §1/§2/§3 与各 wb-* 子技能的高频判据固化成命令，**AI 首选跑它；下文 curl 序列降级为契约参考与脚本不可用时的兜底**。
 
 | 命令 | 固化的判据（不再靠 AI 记） |
 | --- | --- |
@@ -175,10 +175,11 @@ v2 把"查状态、并行观察、模块动作、验证、烧录、取证"收敛
 | `wb flash submit <iap_*.bin>` | 只认 iap 件；幂等键默认 md5 派生（同件重提复用同 job，防二次烧录，§6.2 红线 6 由入口保证）；403 按"授权来源"解释，不引导重启塞 env |
 | `wb wait <job_id>` | 轮询 ≤30s 到终态；**失败自动归因**（①steps.reason → ②sent_hex 空=没发出去 → ③L1 → ④operations.json，即 §3.4 口径） |
 | `wb evidence <job_id> --level L1` | 三级证据读取 |
+| `wb simcon lease/build/step/verify/frames/store/close` | simcon 域全判据：mapping_id 显式、afn/fn 记法本地校验、build 预检先行、lease 闸门、两种 pass（matched/send_only）区分、240s 拆窗提示、僵尸会话 close 兜底——命令选型与输出判读见 `wb-simcon` |
 
 - 环境变量：`WORKBENCH_BASE`（默认 8790）、`WORKBENCH_AI_ADMIN_KEY`、`WORKBENCH_AI_TOKEN`、`WORKBENCH_ROOT`（解析序同 §1.1）。
 - 退出码：0 成功；1 判定不过/任务失败；2 用法错误；3 连不上/缺配置（提示指向对应节）。
-- 冒烟测试：`python3 scripts/test_wb.py`（内置模拟工作台，18 例覆盖 preflight usable 判定/会话 409/幂等键/失败归因/token 遮蔽/`flash run` 全链）。
+- 冒烟测试：`python3 scripts/test_wb.py`（内置模拟工作台，36 例覆盖 preflight usable 判定/会话 409/幂等键/失败归因/token 遮蔽/`flash run` 全链/simcon 全判定路径：记法校验、lease 闸门、两种 pass、task 包裹、entries 信封）。
 
 ### §3.1 让工作台报一次能力清单与源健康
 

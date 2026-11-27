@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb — 工作台执行层 CLI（wb-base 自带，烧录链第一批）。
+"""wb — 工作台执行层 CLI（wb-base 自带，烧录链 + 模拟集中器第一批）。
 
 把 SKILL.md 里的判据固化进代码，AI 只跑命令 + 判读输出，不再手搓 curl：
 
@@ -15,8 +15,19 @@
                                   ③L1 证据 ④operations.json 顺序归因
   wb evidence <job_id> [--level]  读证据
 
+模拟集中器（wb-simcon 域，mapping_id 一律显式 --mapping simcon，绝不自动选口）：
+
+  wb simcon lease                 查口占用（held=true 别提交，按 elapsed 估等待，不盲重试）
+  wb simcon build                 语义构帧预览（0 帧 0 串口暴露缺参；afn/fn 记法本地先校验）
+  wb simcon step                  单步下发 / 只等一帧（send 与 recv-only 二选一；
+                                  pass_kind=send_only|matched 两种 pass 分开标注）
+  wb simcon verify                验证任务：lease→build 预检→提交→等终态→归因 一条链
+  wb simcon frames                会话帧日志（entries 信封、after_seq 游标）
+  wb simcon store                 持久化库查询（events/snapshots/mclt）
+
 红线已由代码保证：不重提 flash job（幂等键默认确定性）、wait 是唯一取结果入口、
-不硬编码 COM 号（一律 mapping_id）、token 不进输出（--json 除外，仍遮蔽 token 字段）。
+不硬编码 COM 号（一律 mapping_id）、simcon 不自动选口、token 不进输出
+（--json 除外，仍遮蔽 token 字段）。
 
 退出码：0 成功；1 判定不过/任务失败；2 用法错误；3 连不上/环境缺配置。
 
@@ -41,6 +52,43 @@ AI_TOKEN = os.environ.get("WORKBENCH_AI_TOKEN", "")
 
 TERMINAL = ("succeeded", "failed", "error", "stopped", "cancelled", "interrupted")
 FLASH_HOSTS = ("cco", "sta")
+# wb-simcon §2.3：afn 两位十六进制（按字节取值）或 0~255 整数；fn 十进制语义 F1/F230 或整数。
+# 带后缀（"10H"）、越界（300）、fn 负数一律本地拒绝——2026-10-28 8276bc8 起服务端也 422，但本地先拦省一轮。
+_AFN_RE = re.compile(r"^[0-9a-fA-F]{2}$")
+_FN_RE = re.compile(r"^F(\d{1,3})$")
+
+
+def _validate_afn_fn(afn, fn, where=""):
+    """返回 (afn, fn) 规范化值；记法非法直接 WbError（不触串口）。where 用于报错定位。"""
+    tag = ("%s: " % where) if where else ""
+    if afn is not None:
+        if isinstance(afn, int):
+            if not 0 <= afn <= 255:
+                raise WbError("usage", "%safn=%d 越界（合法 0~255，两位十六进制或整数）" % (tag, afn), 2)
+        else:
+            s = str(afn).strip()
+            if s.upper().endswith("H") or not _AFN_RE.match(s):
+                raise WbError("usage",
+                              "%safn=%r 格式非法。合法写法：两位十六进制字符串不带后缀（如 \"10\"，按字节取值），"
+                              "或整数 0~255。\"10H\" 是协议库口语记法，不能填进 API。" % (tag, afn), 2)
+            afn = s.lower()
+    if fn is not None:
+        if isinstance(fn, int):
+            if not 0 <= fn <= 255:
+                raise WbError("usage", "%sfn=%d 越界（合法 0~255，如 F230 写 230 或 \"F230\"）" % (tag, fn), 2)
+        else:
+            s = str(fn).strip()
+            m = _FN_RE.match(s.upper())
+            if m:
+                fn = int(m.group(1))
+            elif s.isdigit():
+                fn = int(s)
+            else:
+                raise WbError("usage",
+                              "%sfn=%r 格式非法。合法写法：\"F1\"/\"F230\"（十进制语义）或整数 0~255。" % (tag, fn), 2)
+            if not 0 <= fn <= 255:
+                raise WbError("usage", "%sfn=%d 越界（合法 0~255）" % (tag, fn), 2)
+    return afn, fn
 
 
 class WbError(Exception):
@@ -453,6 +501,445 @@ def cmd_evidence(ctx, args):
         out(ctx, "  %s" % json.dumps(it, ensure_ascii=False)[:400])
 
 
+# ---------------------------------------------------------------- wb simcon（模拟集中器域，wb-simcon 固化）
+#
+# 判据来源（wb-simcon/SKILL.md，脚本化前原文小节）：
+#   §1 红线：mapping_id 必显式，绝不自动选口（不传自选 /dev/ttyS0 报 EIO）——本组命令 --mapping 默认 simcon，
+#      永远把显式 mapping_id 放进请求体，代码保证红线。
+#   §2.2/§9 红线 5：先 build 预检再 step/verify——verify 链内置 build 步骤（0 帧 0 串口暴露缺参）。
+#   §2.4：pass 两种含义（无 expect=仅下发；有 expect=匹配成功）——输出 pass_kind 字段区分。
+#   §8：提交前查 lease（held=true 别提，no_queue_reject 无人排队）——verify 链内置；409 输出占用者。
+#   §8.1：verify 240s 总超时硬闸、强杀后僵尸会话（lease 空闲但口被占 → close 释放）。
+
+SIMCON_V1 = "/api/ai/v1/simcon"  # AI 面（带 token；local_full 下 v1 仍要 Bearer，见 wb-base §2.3）
+SIMCON_DIRECT = "/api/simcon"    # 直连面（无 Bearer：build/responders/status）
+
+
+def _simcon_headers():
+    h = {"Content-Type": "application/json"}
+    tok = _token()
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    return h
+
+
+def simcon_req(method, path, body=None, timeout=60):
+    """simcon AI 面请求：v1 即使本机也要 Bearer（local_full 免 token 只对 v2 生效）。
+    无 token 时仍尝试（部分部署 v1 直连面放行 loopback），401 再报缺 token。"""
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE + path, data=data, method=method,
+                               headers=_simcon_headers())
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode())
+        except Exception:
+            payload = {"detail": str(e)}
+        payload.setdefault("http_error", e.code)
+        return payload
+    except Exception as e:
+        raise WbError("conn", "工作台不在线（%s 连接失败：%s）。启动见 wb-base §1.2。" % (BASE, e), 3)
+
+
+def _simcon_lease():
+    """查 simcon 口占用（只读不阻塞）。v2 lease；404/无路由回退直连面 status。"""
+    j = get("/api/ai/v2/simcon/lease", timeout=15)
+    if j.get("http_error") in (404, 401):
+        st = get(SIMCON_DIRECT + "/status", timeout=15)
+        if st.get("http_error"):
+            return j  # 保持 lease 原样（401 提示补 token）
+        return {"held": bool(st.get("open")), "holder": {"kind": "direct_session"} if st.get("open") else None,
+                "policy": "no_queue_reject", "fallback": "direct_status", "status": st}
+    return j
+
+
+def _simcon_lease_block(ctx, force=False):
+    """提交前闸门：held=true 时输出占用者并拒绝（no_queue_reject：被拒就等，不排队不盲重试）。
+    force=True 跳过闸门（人工确认要排队撞时用，不推荐）。"""
+    lease = _simcon_lease()
+    if lease.get("held") and not force:
+        h = lease.get("holder") or {}
+        out(ctx, "❌ simcon 口被占（policy=%s）：kind=%s actor=%s operation=%s started=%s elapsed=%ss"
+            % (lease.get("policy"), h.get("kind"), h.get("actor"), h.get("operation_id"),
+               h.get("started_at"), h.get("elapsed_seconds")))
+        out(ctx, "   没有人替你排队：等 elapsed 量级结束后再提交；§8.1 僵尸会话（lease 空闲但提交报口占用）"
+                 "用 wb simcon close 释放")
+        ctx["verdict"] = "port_busy"
+        return False
+    return True
+
+
+def cmd_simcon_lease(ctx, args):
+    lease = _simcon_lease()
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask(lease), ensure_ascii=False))
+        ctx["exit"] = 1 if lease.get("held") else 0
+        return
+    if lease.get("http_error"):
+        out(ctx, "❌ lease 查询失败: %s" % json.dumps(mask(lease), ensure_ascii=False)[:300])
+        if lease.get("http_error") == 401:
+            out(ctx, "   v1/v2 simcon 面 401：签 token（wb auth）或 export WORKBENCH_AI_TOKEN；"
+                     "local_full 只免 v2。")
+        ctx["exit"] = 1
+        return
+    if lease.get("held"):
+        h = lease.get("holder") or {}
+        out(ctx, "⛔ simcon 口占用中（policy=%s）" % lease.get("policy"))
+        out(ctx, "   kind=%s actor=%s operation=%s elapsed=%ss"
+            % (h.get("kind"), h.get("actor"), h.get("operation_id"), h.get("elapsed_seconds")))
+        out(ctx, "   被拒就等或改时段，不并发重试（no_queue_reject：没人替你排队）")
+        ctx["exit"] = 1
+    else:
+        out(ctx, "✅ simcon 口空闲（policy=%s），可提交" % lease.get("policy"))
+
+
+def cmd_simcon_build(ctx, args):
+    afn, fn = _validate_afn_fn(args.afn, args.fn, "build")
+    params = json.loads(args.params) if args.params else {}
+    body = {"afn": afn, "fn": fn, "params": params, "direction": args.direction,
+            "profile": args.profile, "seq": args.seq}
+    j = post(SIMCON_DIRECT + "/build", body, timeout=30)  # 直连面无 Bearer
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask(j), ensure_ascii=False))
+        ctx["exit"] = 0 if not j.get("http_error") else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ 构帧失败（%s）: %s" % (j.get("http_error"), json.dumps(j, ensure_ascii=False)[:400]))
+        if j.get("http_error") == 422:
+            out(ctx, "   「缺少参数 X」= params 键不全（键集合由 afn/fn 构帧契约决定）。"
+                     "在这一步暴露代价是 0 帧 0 串口；参数语义见知识库该 afn/fn 帧卡。")
+        ctx["exit"] = 1
+        return
+    out(ctx, "✅ 构帧预览 OK（只算字节，未触串口）: length=%s" % j.get("length"))
+    out(ctx, "   hex: %s" % j.get("hex"))
+    out(ctx, "   下一步: wb simcon step --afn %s --fn %s（单步）或 verify --steps-file（任务）" % (afn, fn))
+
+
+def _simcon_step_result(ctx, j):
+    """step 同步结果判读：pairing/deny/bystanders、两种 pass（wb-simcon §2.4）。
+    v1 实机响应把业务数据包在 result 层（{result:{run_id,step,...}, operation_id}），先解包。
+    实机实测（2026-11-27）：step 键只有 index/name/sent_hex/matched/parsed/reason/result；
+    「两种 pass」的机器判据 = matched 是否非空（非空=匹配成功，null=仅下发）；
+    pairing/deny/bystanders 仅在 auto_expect/否认/插播场景出现，出现就透出。"""
+    inner = j.get("result") if isinstance(j.get("result"), dict) else {}
+    st = inner.get("step") or j.get("step") or {}
+    result = j.get("result") if isinstance(j.get("result"), str) else None
+    result = result or st.get("result")
+    res = {"result": result}
+    if st.get("matched") or st.get("pairing"):
+        res["pass_kind"] = "matched"
+        res["pairing"] = st.get("pairing")
+        res["matched"] = st.get("matched")
+    else:
+        res["pass_kind"] = "send_only"
+    if st.get("deny"):
+        res["deny"] = st["deny"]
+    if st.get("bystanders"):
+        res["bystanders"] = st["bystanders"]
+    res["_step"] = st
+    return res
+
+
+def cmd_simcon_step(ctx, args):
+    if not _simcon_lease_block(ctx):
+        ctx["exit"] = 1
+        return
+    body = {"mapping_id": args.mapping, "client_request_id": args.client_request_id
+            or ("step-%d" % int(time.time() * 1000))}
+    if args.profile:
+        body["profile"] = args.profile
+    if args.recv_only:
+        if args.send:
+            raise WbError("usage", "send 与 --recv-only 二选一（等一帧时不发送）", 2)
+        afn, fn = _validate_afn_fn(args.expect_afn, args.expect_fn, "expect")
+        if afn is None or fn is None:
+            raise WbError("usage", "--recv-only 必给 --expect-afn/--expect-fn（等错目标会白等）", 2)
+        body["recv_only"] = True
+        body["expect"] = {"afn": afn, "fn": fn}
+        body["expect_timeout"] = args.expect_timeout
+    else:
+        if not args.send:
+            raise WbError("usage", "缺 send：用 --send \"<afn> <fn> [json参数]\"（如 --send \"10 F230 {}\"）"
+                                   "或 --recv-only 只等一帧", 2)
+        parts = args.send.split(None, 2)
+        if len(parts) < 2:
+            raise WbError("usage", "--send 格式：<afn> <fn> [params JSON]，如 \"10 F230 {\\\"task_id\\\":1}\"", 2)
+        afn, fn = _validate_afn_fn(parts[0], parts[1], "send")
+        params = json.loads(parts[2]) if len(parts) > 2 else {}
+        if not args.no_build_first:
+            _self_build_check(ctx, afn, fn, params, args.profile)
+        body["send"] = {"afn": afn, "fn": fn, "params": params}  # ADR-5：只收 afn/fn+params，raw 直接报错
+        if args.expect_afn or args.expect_fn:  # send 也能带 expect：判「对端有没有反应」（§2.4）
+            e_afn, e_fn = _validate_afn_fn(args.expect_afn, args.expect_fn, "expect")
+            body["expect"] = {"afn": e_afn, "fn": e_fn}
+        if args.expect_timeout:
+            body["expect_timeout"] = args.expect_timeout
+    j = simcon_req("POST", SIMCON_V1 + "/step", body, timeout=(args.expect_timeout or 30) + 60)
+    res = _simcon_step_result(ctx, j)
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask({"request": mask(body), "response": mask(j), "judged":
+                                  {k: v for k, v in res.items() if k != "_step"}}), ensure_ascii=False))
+        ctx["exit"] = 0 if res.get("result") == "pass" else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ step 失败（%s）: %s" % (j.get("http_error"), json.dumps(mask(j), ensure_ascii=False)[:400]))
+        if j.get("http_error") == 422:
+            out(ctx, "   422 构帧缺参：先 wb simcon build 预检（0 帧代价），补齐 params 再来")
+        elif j.get("http_error") == 409:
+            out(ctx, "   409 口占用/幂等冲突：等对方释放，不硬抢不并发重试")
+        ctx["exit"] = 1
+        return
+    st = res.get("_step") or {}
+    if res.get("result") == "pass":
+        if res.get("pass_kind") == "matched":
+            out(ctx, "✅ pass（pass_kind=matched，对端应答已匹配）")
+            out(ctx, "   matched: %s" % res.get("matched"))
+        else:
+            out(ctx, "⚠️ pass（pass_kind=send_only，仅下发无接收断言）——只证明帧发出去了，"
+                     "不证明对端反应；要判对端必须带 expect")
+        for b in res.get("bystanders") or []:
+            out(ctx, "   插播帧: %s" % json.dumps(b, ensure_ascii=False)[:200])
+        ctx["exit"] = 0
+    else:
+        reason = st.get("reason") or ""
+        out(ctx, "❌ %s: %s" % (res.get("result") or "fail", reason or
+                                json.dumps(mask(st or j), ensure_ascii=False)[:400]))
+        if res.get("deny"):
+            out(ctx, "   否认帧: %s" % json.dumps(res["deny"], ensure_ascii=False)[:200])
+        if "未收到期望帧" in str(reason):
+            unmatched = st.get("received_hex") or []
+            out(ctx, "   超时未匹配是业务事实不是故障：窗内收到 %d 帧但特征不符"
+                     "（如「AFN 不匹配: 期望0x06, 实际0x14」）；无差异=窗内没帧，查链路/上报周期" % len(unmatched))
+            for h in unmatched[:3]:
+                out(ctx, "   窗内帧: %s" % h)
+        ctx["exit"] = 1
+
+
+def _self_build_check(ctx, afn, fn, params, profile):
+    """verify 链内置的 build 预检：缺参在 0 帧 0 串口阶段暴露（wb-simcon §2.2）。"""
+    body = {"afn": afn, "fn": fn, "params": params, "direction": "down"}
+    if profile:
+        body["profile"] = profile
+    j = post(SIMCON_DIRECT + "/build", body, timeout=30)
+    if j.get("http_error"):
+        raise WbError("build", "build 预检失败（未触串口）：%s。先补齐 params（缺参措辞见响应）再提交。"
+                      % json.dumps(j, ensure_ascii=False)[:300], 1)
+    return j
+
+
+def _simcon_steps_from_args(args):
+    """从 --steps-file / --step 收集 steps[]；顺便对每个 send 做 build 预检。"""
+    steps = []
+    if args.steps_file:
+        raw = json.load(open(os.path.abspath(os.path.expanduser(args.steps_file))))
+        steps = raw.get("steps") if isinstance(raw, dict) else raw
+        if not isinstance(steps, list) or not steps:
+            raise WbError("usage", "steps 文件要给非空 steps[] 数组（每项含 name + send/wait_mclt_stored/read_mclt_11e3）", 2)
+    if args.step:
+        for one in (args.step if isinstance(args.step, list) else [args.step]):
+            parts = one.split(None, 2)
+            if len(parts) < 2:
+                raise WbError("usage", '--step 格式："<afn> <fn> [params JSON]" 或 "<afn> <fn>"（无参），'
+                                       '如 --step "10 F230 {\\"task_id\\\":1}"', 2)
+            afn, fn = _validate_afn_fn(parts[0], parts[1], "--step")
+            params = json.loads(parts[2]) if len(parts) > 2 else {}
+            steps.append({"name": args.name or ("s%d" % (len(steps) + 1)), "send": {"afn": afn, "fn": fn, "params": params}})
+    for i, s in enumerate(steps):
+        send = s.get("send") or {}
+        if send:
+            afn, fn = _validate_afn_fn(send.get("afn"), send.get("fn"), "steps[%d].send" % i)
+            send["afn"], send["fn"] = afn, fn
+    return steps
+
+
+def cmd_simcon_verify(ctx, args):
+    t0 = time.time()
+    res = {"verdict": None, "mapping_id": args.mapping}
+    ctx["verdict"] = res["verdict"]
+
+    # ① lease 闸门（held=true 拒提；no_queue_reject）
+    if not _simcon_lease_block(ctx, force=args.force):
+        res["verdict"] = "port_busy"
+        res["hint"] = "等占用者到终态再提交；僵尸会话（提交报口占用但 lease 空闲）用 wb simcon close"
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+
+    # ② steps 收集 + 逐 send 规范化
+    steps = _simcon_steps_from_args(args)
+    if not steps:
+        raise WbError("usage", "需要 --step 或 --steps-file（steps 非空，逐项含 send）", 2)
+
+    # ③ build 预检每个 send（缺参 0 帧暴露；服务端 422「构帧失败:缺少参数 X」就不会死在链路上）
+    builds = []
+    for s in steps:
+        send = s.get("send")
+        if send:
+            try:
+                builds.append({"step": s.get("name"), "ok": True,
+                               **_self_build_check(ctx, send["afn"], send["fn"], send.get("params") or {}, args.profile)})
+            except WbError as e:
+                res["verdict"] = "build_failed"
+                res["step"] = s.get("name")
+                res["error"] = str(e)
+                res["hint"] = "参数不全死在预检（0 帧 0 串口）是正确姿势；补齐 params 再提交"
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                ctx["exit"] = 1
+                return
+    res["build_preview"] = [{"step": b.get("step"), "length": b.get("length")} for b in builds]
+
+    # ④ 提交（v2 verification-runs：{"task":{…}} 形状是硬要求，平铺 422）
+    key = args.client_request_id or ("simcon-verify-%d" % int(time.time() * 1000))
+    task = {"mapping_id": args.mapping, "steps": steps, "client_request_id": key}
+    if args.profile:
+        task["profile"] = args.profile
+    if args.fail_fast is not None:
+        task["fail_fast"] = args.fail_fast
+    if args.enable_responder is not None:
+        task["enable_responder"] = args.enable_responder
+    job = post("/api/ai/v2/verification-runs",
+               {"task": task, "client_request_id": key + "-vr"}, timeout=60)
+    job_id = job.get("job_id")
+    if not job_id:
+        res["verdict"] = "submit_failed"
+        res["detail"] = mask(job)
+        if job.get("http_error") == 422 and "Extra inputs" in str(job.get("message", "")):
+            res["hint"] = "v1 平铺字段带上了顶层（422 Extra inputs）：脚本已包 task 还报错说明旧版服务，走 v1 simcon/verify"
+        elif job.get("http_error") == 409:
+            res["hint"] = "409 口占用/verify 运行守卫：等对方终态，不并发重试（不可取消的任务只能等）"
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+    res["job_id"] = job_id
+
+    # ⑤ 等终态（verify 不可取消；240s 硬闸由服务端执行，客户端只到 deadline）
+    deadline = time.time() + args.timeout
+    while True:
+        remain = max(1, min(30, int(deadline - time.time())))
+        job = get("/api/ai/v2/jobs/%s?wait_seconds=%d" % (job_id, remain), timeout=remain + 20)
+        state = job.get("job_state")
+        if state in TERMINAL or time.time() >= deadline:
+            break
+    res["job_state"] = state
+    res["duration_seconds"] = round(time.time() - t0, 1)
+    if state not in TERMINAL:
+        res["verdict"] = "timeout"
+        res["hint"] = ("等待超时仍未终态：verify 不可取消、不并发重提；继续 wb wait %s 等。"
+                       "服务端 240s 总闸会强杀落 error；长等待步骤（wait_mclt_stored>180s、"
+                       "expect_timeout>180s）拆成多轮短窗 job 在客户端循环" % job_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        ctx["exit"] = 1
+        return
+
+    # ⑥ 判定：succeeded 只代表跑完，业务结论看 summary/steps；两种 pass 分开标注
+    rres = ((job.get("result") or {}).get("result") or {})
+    jsteps = rres.get("steps") or []
+    summary = job.get("summary") or ""
+    passed = fails = 0
+    kinds = []
+    for s in jsteps:
+        if s.get("result") == "pass":
+            passed += 1
+            has_expect = bool(s.get("expect") or (s.get("pairing")))
+            kinds.append({"step": s.get("name"), "pass_kind": "matched" if has_expect else "send_only",
+                          "note": None if has_expect else "仅下发，无接收断言（不证明对端反应）"})
+        elif s.get("result") in ("fail", "error"):
+            fails += 1
+    res["steps_judged"] = {"pass": passed, "fail": fails, "pass_kinds": kinds}
+    mm = re.search(r"(pass|fail)\s*\((\d+)\s*pass/(\d+)\s*fail\)", summary)
+    res["business_verdict"] = mm.group(1) if mm else ("pass" if fails == 0 and passed > 0 else None)
+    res["run_id"] = rres.get("run_id") or (job.get("result") or {}).get("run_id")
+    if state != "succeeded":
+        res["verdict"] = "failed"
+        attr_ctx = {"lines": []}
+        _attribution(attr_ctx, job)
+        res["attribution"] = attr_ctx["lines"]
+        res["hint"] = "任务没跑完（强杀/错误）：按 attribution 归因；强杀后僵尸会话占口用 wb simcon close 释放再重试"
+    elif res["business_verdict"] == "pass":
+        res["verdict"] = "verify_pass"
+    else:
+        res["verdict"] = "verify_fail"
+        res["summary"] = summary
+        res["hint"] = "任务跑完但业务判定 fail：看 steps_judged 里失败步 reason；succeeded≠验证通过"
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    ctx["exit"] = 0 if res["verdict"] == "verify_pass" else 1
+
+
+def cmd_simcon_frames(ctx, args):
+    qs = ["limit=%d" % args.limit]
+    for k, v in (("run_id", args.run_id), ("session_id", args.session_id),
+                 ("direction", args.direction), ("updown", args.updown),
+                 ("afn", args.afn), ("fn", args.fn), ("kind", args.kind)):
+        if v:
+            qs.append("%s=%s" % (k, v))
+    if args.after_seq:
+        qs.append("after_seq=%d" % args.after_seq)
+    j = simcon_req("GET", SIMCON_V1 + "/frames?" + "&".join(qs), timeout=30)
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask(j), ensure_ascii=False))
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ frames 失败（%s）: %s" % (j.get("http_error"), json.dumps(mask(j), ensure_ascii=False)[:300]))
+        if j.get("http_error") == 404:
+            out(ctx, "   404 无会话：先跑一次 step/verify 建会话")
+        ctx["exit"] = 1
+        return
+    entries = j.get("entries") or []
+    counts = j.get("counts") or {}
+    out(ctx, "✅ %d 条（信封键是 entries 不是 frames）counts=%s has_more=%s next_after_seq=%s"
+        % (len(entries), json.dumps(counts, ensure_ascii=False), j.get("has_more"), j.get("next_after_seq")))
+    for e in entries[:args.limit]:
+        parsed = e.get("parsed")
+        out(ctx, "  seq=%s %s %s%s"
+            % (e.get("seq"), e.get("frame_hex"), e.get("kind") or e.get("direction") or "",
+               (" parsed=" + json.dumps(parsed, ensure_ascii=False)[:160]) if parsed else ""))
+    if j.get("has_more"):
+        out(ctx, "   翻页: --after-seq %s（游标取 next_after_seq）" % j.get("next_after_seq"))
+
+
+def cmd_simcon_store(ctx, args):
+    what = args.what
+    qs = ["limit=%d" % args.limit]
+    for k in ("afn", "fn", "task_no"):
+        v = getattr(args, k)
+        if v:
+            qs.append("%s=%s" % (k, v))
+    path = {"events": "/store/events", "snapshots": "/store/snapshots",
+            "mclt": "/store/mclt"}[what]
+    if args.snapshot_id:
+        path = "/store/snapshots/%s" % args.snapshot_id
+        qs = []
+    j = simcon_req("GET", SIMCON_V1 + path + ("?" + "&".join(qs) if qs else ""), timeout=30)
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask(j), ensure_ascii=False))
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ store/%s 失败（%s）: %s" % (what, j.get("http_error"), json.dumps(mask(j), ensure_ascii=False)[:300]))
+        ctx["exit"] = 1
+        return
+    items = j.get("items") or j.get("entries") or []
+    out(ctx, "✅ store/%s %d 条（持久化库，跨会话保留、按天滚动 5 天；查「刚才那批」用 frames）"
+        % (what, len(items)))
+    for it in items[:args.limit]:
+        out(ctx, "  %s" % json.dumps(it, ensure_ascii=False)[:300])
+
+
+def cmd_simcon_close(ctx, args):
+    j = simcon_req("POST", SIMCON_V1 + "/close", {}, timeout=30)
+    if ctx.get("json"):
+        out(ctx, json.dumps(mask(j), ensure_ascii=False))
+        ctx["exit"] = 0 if not j.get("http_error") else 1
+        return
+    if j.get("http_error"):
+        out(ctx, "❌ close 失败（%s）: %s" % (j.get("http_error"), json.dumps(mask(j), ensure_ascii=False)[:300]))
+        ctx["exit"] = 1
+        return
+    out(ctx, "✅ simcon 会话已关闭，串口释放（日志保留可查）。§8.1 僵尸会话（提交报口占用、lease 显示空闲）"
+             "用它释放后重试，不要反复重提 verify")
+
+
 # ---------------------------------------------------------------- wb flash run（一条命令编排整条烧录链）
 
 def _latest_bin(repo):
@@ -791,15 +1278,15 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("health", help="8790 探活")
-    s.set_defaults(fn=cmd_health)
+    s.set_defaults(cmd_fn=cmd_health)
 
     s = sub.add_parser("status", help="8766 + 8790 + 串口桥一屏")
-    s.set_defaults(fn=cmd_status)
+    s.set_defaults(cmd_fn=cmd_status)
 
     s = sub.add_parser("preflight", help="开串口前过线判定（只验目标口）")
     s.add_argument("mapping_id")
     s.add_argument("--no-open", action="store_true", help="跳过打开检查")
-    s.set_defaults(fn=cmd_preflight)
+    s.set_defaults(cmd_fn=cmd_preflight)
 
     s = sub.add_parser("auth", help="签最小权限 grant")
     s.add_argument("--scopes", required=True, help="逗号分隔，如 module_flash:execute,module_session:ensure,evidence:read")
@@ -807,7 +1294,7 @@ def build_parser():
     s.add_argument("--resources", default="*", help="逗号分隔；默认 *（谨慎）")
     s.add_argument("--firmware-root", nargs="*", help="烧录必给：允许烧录目录白名单")
     s.add_argument("--ttl", type=int, default=3600)
-    s.set_defaults(fn=cmd_auth)
+    s.set_defaults(cmd_fn=cmd_auth)
 
     s = sub.add_parser("session", help="模块串口会话")
     ssub = s.add_subparsers(dest="saction", required=True)
@@ -815,13 +1302,13 @@ def build_parser():
     e.add_argument("module", choices=FLASH_HOSTS)
     e.add_argument("--mapping", required=True, help="mapping_id，不硬编码 COM 号")
     e.add_argument("--client-request-id")
-    e.set_defaults(fn=cmd_session)
+    e.set_defaults(cmd_fn=cmd_session)
     st = ssub.add_parser("stop")
     st.add_argument("session_id", help="ms-xxxx")
     st.add_argument("--force", action="store_true",
                     help="409「会话仍有活动观察任务」时用（先例：force stop 成功）")
     st.add_argument("--client-request-id")
-    st.set_defaults(fn=cmd_session)
+    st.set_defaults(cmd_fn=cmd_session)
 
     s = sub.add_parser("flash", help="烧录")
     ssub = s.add_subparsers(dest="faction", required=True)
@@ -834,7 +1321,7 @@ def build_parser():
     f.add_argument("--client-request-id")
     f.add_argument("--new-key", action="store_true", help="强制新幂等键（仅在确认要重烧时用）")
     f.add_argument("--allow-any", action="store_true", help="允许非 iap_ 件名（不推荐）")
-    f.set_defaults(fn=cmd_flash)
+    f.set_defaults(cmd_fn=cmd_flash)
 
     r = ssub.add_parser("run", help="一条命令编排整条烧录链，输出单个 JSON 判定（主路径）")
     r.add_argument("--bin", help="iap 固件路径")
@@ -848,18 +1335,87 @@ def build_parser():
     r.add_argument("--banner-wait", type=int, default=25,
                    help="BURN SUCCESS 后等横幅的秒数；仍缺则同会话自动 reboot 补采")
     r.add_argument("--keep-session", action="store_true", help="烧完不释放会话（默认释放）")
-    r.set_defaults(fn=cmd_flash_run)
+    r.set_defaults(cmd_fn=cmd_flash_run)
 
     s = sub.add_parser("wait", help="等 job 终态，失败自动归因")
     s.add_argument("job_id")
     s.add_argument("--timeout", type=int, default=600)
-    s.set_defaults(fn=cmd_wait)
+    s.set_defaults(cmd_fn=cmd_wait)
 
     s = sub.add_parser("evidence", help="读证据")
     s.add_argument("job_id")
     s.add_argument("--level", choices=["L1", "L2", "L3"], default="L1")
     s.add_argument("--limit", type=int, default=5)
-    s.set_defaults(fn=cmd_evidence)
+    s.set_defaults(cmd_fn=cmd_evidence)
+
+    s = sub.add_parser("simcon", help="模拟集中器（mapping_id 一律显式，默认 simcon，不自动选口）")
+    ssub = s.add_subparsers(dest="simcon_action", required=True)
+
+    sc = ssub.add_parser("lease", help="查 simcon 口占用（held=true 别提交，no_queue_reject 没人排队）")
+    sc.set_defaults(cmd_fn=cmd_simcon_lease)
+
+    sc = ssub.add_parser("build", help="语义构帧预览（只算字节不触串口；缺参 0 帧暴露）")
+    sc.add_argument("--afn", required=True, help="两位十六进制（\"10\"，不带 H 后缀）或整数")
+    sc.add_argument("--fn", required=True, help="\"F1\"/\"F230\"（十进制语义）或整数")
+    sc.add_argument("--params", default="{}", help="JSON 字符串，键集合由 afn/fn 构帧契约决定")
+    sc.add_argument("--direction", default="down")
+    sc.add_argument("--profile", default=None)
+    sc.add_argument("--seq", type=int, default=1)
+    sc.set_defaults(cmd_fn=cmd_simcon_build)
+
+    sc = ssub.add_parser("step", help="单步下发 / 只等一帧（send 与 recv-only 二选一；同步）")
+    sc.add_argument("--send", help='"<afn> <fn> [params JSON]"，如 "10 F230 {\\"task_id\\":1}"')
+    sc.add_argument("--recv-only", action="store_true", help="只等一帧 CCO 主动上报（不发送）")
+    sc.add_argument("--expect-afn", help="预期 afn（06 等；send 模式带它=判对端应答，recv-only 模式=等待目标）")
+    sc.add_argument("--expect-fn", help="预期 fn（F230 等；与 --expect-afn 配对）")
+    sc.add_argument("--expect-timeout", type=int, default=None,
+                    help="等待档位（不给走 expect_rules per-Fn 默认：5s/单抄59s/并抄99s）")
+    sc.add_argument("--no-build-first", action="store_true",
+                    help="跳过内置 build 预检（默认预检：缺参 0 帧暴露，别轻易跳）")
+    sc.add_argument("--mapping", default="simcon", help="红线：显式 mapping_id，绝不自动选口")
+    sc.add_argument("--profile", default=None)
+    sc.add_argument("--client-request-id")
+    sc.set_defaults(cmd_fn=cmd_simcon_step)
+
+    sc = ssub.add_parser("verify", help="验证任务一条链：lease→build 预检→提交→等终态→判定归因（JSON）")
+    sc.add_argument("--step", action="append", default=None,
+                    help='单步骤 "<afn> <fn> [params JSON]"，可重复多次组成 steps')
+    sc.add_argument("--steps-file", help="JSON 文件：steps[] 数组（或 {\"steps\":[...]}），支持语义步骤 wait_mclt_stored/read_mclt_11e3")
+    sc.add_argument("--name", default=None, help="--step 时的步骤名（默认 s1）")
+    sc.add_argument("--profile", default=None, help="全局信息（地址/协议类型）来自 profile，别塞进 params")
+    sc.add_argument("--mapping", default="simcon", help="红线：显式 mapping_id")
+    sc.add_argument("--timeout", type=int, default=300,
+                    help="等终态总秒数（服务端 240s 硬闸；>240 的等待步骤要拆窗在客户端循环）")
+    sc.add_argument("--fail-fast", type=int, default=None, choices=[0, 1])
+    sc.add_argument("--enable-responder", type=int, default=None, choices=[0, 1])
+    sc.add_argument("--client-request-id")
+    sc.add_argument("--force", action="store_true", help="跳过 lease 闸门（不推荐；no_queue_reject 被拒就等）")
+    sc.set_defaults(cmd_fn=cmd_simcon_verify)
+
+    sc = ssub.add_parser("frames", help="会话帧日志（信封键 entries；游标 after_seq=next_after_seq）")
+    sc.add_argument("--run-id", default=None, help="本次运行（verify/step 响应里的 run_id）")
+    sc.add_argument("--session-id", default=None)
+    sc.add_argument("--direction", choices=["tx", "rx"], default=None)
+    sc.add_argument("--updown", choices=["up", "down"], default=None, help="up=上行帧（CCO 主动上报）")
+    sc.add_argument("--afn", default=None)
+    sc.add_argument("--fn", default=None)
+    sc.add_argument("--kind", default=None, help="step_send/manual_send/auto_reply")
+    sc.add_argument("--after-seq", type=int, default=None)
+    sc.add_argument("--limit", type=int, default=50)
+    sc.set_defaults(cmd_fn=cmd_simcon_frames)
+
+    sc = ssub.add_parser("store", help="持久化库查询（跨会话保留；查「刚才那批」用 frames）")
+    sc.add_argument("what", choices=["events", "snapshots", "mclt"],
+                    help="events=06H 上报历史 / snapshots=下发查询快照 / mclt=F230 存数")
+    sc.add_argument("--snapshot-id", default=None, help="snapshots 明细行（给快照 id）")
+    sc.add_argument("--afn", default=None)
+    sc.add_argument("--fn", default=None)
+    sc.add_argument("--task-no", type=int, default=None)
+    sc.add_argument("--limit", type=int, default=20)
+    sc.set_defaults(cmd_fn=cmd_simcon_store)
+
+    sc = ssub.add_parser("close", help="关 simcon 会话释放串口（僵尸会话兜底）")
+    sc.set_defaults(cmd_fn=cmd_simcon_close)
     return p
 
 
@@ -874,7 +1430,7 @@ def main(argv=None):
         args.mapping = "cco-main" if args.module == "cco" else "sta-main"
     ctx = {"lines": [], "exit": 0, "json": json_flag}
     try:
-        args.fn(ctx, args)
+        args.cmd_fn(ctx, args)
     except WbError as e:
         print("❌ %s" % e, file=sys.stderr)
         return e.exit_code
