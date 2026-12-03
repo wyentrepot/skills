@@ -4,7 +4,7 @@ description: 工作台技能入口：按需加载子技能。覆盖接入/授权
 argument-hint: "[task, e.g. 解析这帧报文 / 烧录固件 / 查已解析帧 / 调测模拟电表 / 跑验证用例 / 排查采集漏点]"
 metadata:
   author: reasonix
-  version: "4.1.0"
+  version: "4.2.0"
   applies-to: 任意工作区（<WORKBENCH_ROOT> 按序单点解析见 wb-base §1.1）
   source: 本文件只是入口，细节在各 wb-* 子技能（技能名即索引名，索引根见 wb-base §1.1）；红线与硬前提唯一来源是 wb-base，本文件不复制
 ---
@@ -51,7 +51,7 @@ curl -s -H "X-Host-Token: $TOKEN" http://$HOST:8766/api/v1/status   # 或直接�
 | --- | --- | --- |
 | 烧录验证链 | "烧一版固件"、"烧完确认入网/真烧成" | wb-base → wb-serial（preflight+会话）→ wb-flash（烧录判定）→ wb-listener（入网/帧证据） |
 | 采集排障链 | "漏点/不入网/这轮抄表断在哪跳"、"解释某帧" | wb-base → wb-listener（查帧定位）→ wb-simcon/wb-simeter（复现或注入）→ wb-appframe 或 mclt-collect-analysis（离线深解析） |
-| 用例回归链 | "黑盒测试"、"跑一遍用例"、"搭回归" | wb-base → wb-casetest（给入参跑 case_run → 拿四态结论）→ wb-simcon/wb-listener（过程与帧证据） |
+| 用例回归链 | "黑盒测试"、"测个组网抄表"、"跑一遍用例"、"搭回归" | wb-casetest（**场景话直接 `case_run do 组网抄表`**，不用挑用例 id / 拼参数 → 拿四态结论）→ 仅在结论要帧证据时才补 wb-simcon/wb-listener |
 
 ## §3 硬前提与红线（唯一来源：wb-base，此处不复制）
 
