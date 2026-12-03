@@ -1,0 +1,1399 @@
+/**
+ * dsh-req-switcher — client half.
+ *
+ * Registers a Better Sidebar tab ("需求") next to Files / Changes / Tasks. It
+ * lists one project's requirements (req-mgmt layout) and turns a click on one
+ * into a change of the target Bot's working folder to that requirement's own
+ * directory, followed by DS Bot's own folder follow: the Bot's next turn opens
+ * a new part in the requirement, so one requirement means one Session and the
+ * reader keeps the context.
+ *
+ * Two target modes:
+ *   - auto   — the Bot (or group chat) the current Session belongs to,
+ *   - fixed  — one Bot picked in the panel, whatever Session is on screen,
+ * and either way a requirement's own binding wins over both.
+ *
+ * The Bot side talks to DS Bot over the same-origin `POST api/bot` channel its
+ * own window uses (`state` to read the team, `update-bot` to move a folder), so
+ * no token or host-side coupling is involved.
+ *
+ * Rendered with React from the browser module table; no build step, no JSX.
+ *
+ * @module dsh-req-switcher/client
+ */
+
+window.__ModuleLoader__.load({
+  id: 'dsh-req-switcher',
+
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    const ENTRY_ID = 'req-switcher'
+    const API = 'api/req-switcher/api'
+    const MODE_KEY = 'dsh.req-switcher.panel.mode'
+    const FIXED_KEY = 'dsh.req-switcher.panel.fixed-bot'
+    // Requirement → Bot binding, kept in the browser: one reader, one machine,
+    // and it applies on a page refresh without reloading the Host half.
+    const BIND_KEY = 'dsh.req-switcher.panel.bindings'
+    const DOCK_KEY = 'dsh.req-switcher.dock.expanded'
+
+    /** Cordis client context captured in `apply`, used by event handlers. */
+    let pluginCtx
+
+    /* --------------------------------------------------------------- i18n -- */
+
+    const DICTS = {
+      zh: {
+        title: '需求',
+        description: '列出项目需求，点一条把 Bot 的工作目录切到该需求目录，新会话即在新需求里',
+        refresh: '刷新',
+        expand: '展开需求面板',
+        collapse: '收起',
+        mode: '目标 Bot',
+        modeAuto: '自动',
+        modeFixed: '指定',
+        autoFollow: '跟随当前会话',
+        autoUnknown: '当前会话不是某个 Bot 的对话',
+        pickBot: '选择 Bot',
+        noTeam: '未连到 DS Bot 团队数据：需求照常可看，切工作目录暂不可用',
+        project: '项目',
+        indexRoot: '索引',
+        tokensUnit: 'tok',
+        tokensIn: '输入',
+        tokensOut: '输出',
+        tokensCache: '缓存读',
+        tokensSessions: '个会话',
+        noProject: '还没有确定项目目录',
+        empty: '这个项目还没有需求',
+        emptyHint: '下面输入标题就能建一条',
+        loading: '读取中…',
+        newPlaceholder: '新需求标题',
+        create: '新建',
+        creating: '创建中…',
+        open: '切换到这个需求',
+        bound: '已绑定',
+        bind: '绑定',
+        unbind: '解绑',
+        bindTo: '把该需求绑定到',
+        moved: '已把工作目录切到',
+        movedTo: '的工作目录 →',
+        already: '已经在该需求目录，未做改动',
+        noTarget: '先选一个目标 Bot（或用指定模式），再点需求',
+        failed: '失败：',
+        created: '已新建',
+        skeleton: '骨架不全',
+        progress: '交付',
+        workdir: '工作路径',
+        customize: '改路径',
+        reset: '恢复默认',
+        resetDone: '工作路径恢复为需求目录',
+        resetDone2: '已恢复默认',
+        pickerTitle: '选择目录',
+        parent: '上一级',
+        choose: '选这个目录',
+        cancel: '取消',
+        listingEmpty: '没有子目录',
+        listingFailed: '目录读取失败：',
+        noDirectoryService: '目录浏览服务未就绪',
+        botUnnamed: '未命名 Bot',
+        selfHint: '该需求绑定',
+      },
+      en: {
+        title: 'Requirements',
+        description: 'Lists a project’s requirements; a click moves the target Bot’s working folder there so the next Session runs in that requirement.',
+        refresh: 'Refresh',
+        expand: 'Show the requirements panel',
+        collapse: 'Collapse',
+        mode: 'Target Bot',
+        modeAuto: 'Auto',
+        modeFixed: 'Fixed',
+        autoFollow: 'Follow this Session',
+        autoUnknown: 'This Session is not a Bot conversation',
+        pickBot: 'Pick a Bot',
+        noTeam: 'No DS Bot team data — requirements list, folder switching unavailable',
+        project: 'Project',
+        indexRoot: 'Index',
+        tokensUnit: 'tok',
+        tokensIn: 'input',
+        tokensOut: 'output',
+        tokensCache: 'cache read',
+        tokensSessions: 'sessions',
+        noProject: 'No project directory yet',
+        empty: 'No requirements in this project yet',
+        emptyHint: 'Type a title below to create one',
+        loading: 'Loading…',
+        newPlaceholder: 'New requirement title',
+        create: 'Create',
+        creating: 'Creating…',
+        open: 'Move here',
+        bound: 'bound',
+        bind: 'Bind',
+        unbind: 'Unbind',
+        bindTo: 'Bind this requirement to',
+        moved: 'Working folder moved to',
+        movedTo: '→',
+        already: 'Already in that folder — nothing changed',
+        noTarget: 'Pick a target Bot (or use Fixed mode) first',
+        failed: 'Failed: ',
+        created: 'Created',
+        skeleton: 'incomplete skeleton',
+        progress: 'Delivery',
+        workdir: 'Working folder',
+        customize: 'Change',
+        reset: 'Use default',
+        resetDone2: 'Back to the default',
+        pickerTitle: 'Choose a directory',
+        parent: 'Parent',
+        choose: 'Use this directory',
+        cancel: 'Cancel',
+        listingEmpty: 'No subdirectories',
+        listingFailed: 'Could not list the directory: ',
+        noDirectoryService: 'Directory browsing unavailable',
+        botUnnamed: 'Unnamed Bot',
+        selfHint: 'bound to',
+      },
+    }
+
+    /**
+     * Optional services are read through `ctx.get()`: reading an undeclared
+     * service as a property (`ctx.locale`) throws in Cordis.
+     */
+    const optional = (key) => {
+      try {
+        return pluginCtx?.get?.(key)
+      } catch {
+        return undefined
+      }
+    }
+
+    const browserLanguage = () => {
+      try {
+        return document?.documentElement?.lang || navigator?.language || ''
+      } catch {
+        return ''
+      }
+    }
+
+    const pickDict = () => {
+      try {
+        const id = String(optional('locale')?.getLocale?.().id ?? browserLanguage())
+        return DICTS[id.toLowerCase().startsWith('zh') ? 'zh' : 'en']
+      } catch {
+        return DICTS.zh
+      }
+    }
+
+    /* ------------------------------------------------------- local storage -- */
+
+    const readStored = (key, fallback) => {
+      try {
+        const raw = window.localStorage.getItem(key)
+        return raw === null ? fallback : JSON.parse(raw)
+      } catch {
+        return fallback
+      }
+    }
+
+    const writeStored = (key, value) => {
+      try {
+        window.localStorage.setItem(key, JSON.stringify(value))
+      } catch {
+        /* a refusing browser simply forgets the preference */
+      }
+    }
+
+    /* ---------------------------------------------------------- host calls -- */
+
+    const endpoint = (path) => new URL(path, document.baseURI).toString()
+
+    async function rpc(method, params = {}) {
+      const response = await fetch(endpoint(API), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method, params }),
+      })
+      const text = await response.text()
+      let parsed = {}
+      try {
+        parsed = text ? JSON.parse(text) : {}
+      } catch {
+        throw new Error(`invalid JSON (HTTP ${response.status})`)
+      }
+      if (!response.ok) throw new Error(parsed.error || `HTTP ${response.status}`)
+      if (parsed.ok !== true) throw new Error(parsed.error || 'request failed')
+      return parsed.value
+    }
+
+    /**
+     * One call on DS Bot's own same-origin channel — the one its window uses.
+     * `state` reads the team (every Bot with its working folder and live
+     * Session), `update-bot` writes one Bot's folder.
+     */
+    async function botApi(method, payload = {}) {
+      const response = await fetch(endpoint('api/bot'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ endpoint: method, payload }),
+      })
+      const text = await response.text()
+      let parsed = {}
+      try {
+        parsed = text ? JSON.parse(text) : {}
+      } catch {
+        throw new Error(`invalid JSON (HTTP ${response.status})`)
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (parsed.ok !== true) throw new Error(parsed.error?.message || parsed.error?.code || 'request failed')
+      return parsed.value
+    }
+
+    const errorText = (error) => (error && error.message ? error.message : String(error))
+
+    /* -------------------------------------------------------------- styles -- */
+
+    const CSS = `
+.rsx-panel {
+  display: flex; flex-direction: column; height: 100%; min-height: 0;
+  color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.45;
+}
+.rsx-panel * { box-sizing: border-box; }
+.rsx-head {
+  display: flex; align-items: center; gap: 6px; padding: 8px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1); flex: none;
+}
+.rsx-title { font-weight: 600; font-size: 12px; }
+.rsx-count {
+  font-size: 11px; color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-2); border-radius: 999px; padding: 0 6px;
+}
+.rsx-spacer { flex: 1; }
+.rsx-btn {
+  font: inherit; font-size: 12px; color: var(--dsw-alias-label-secondary);
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  padding: 2px 6px; cursor: pointer; white-space: nowrap;
+}
+.rsx-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.rsx-btn:disabled { opacity: .45; cursor: default; }
+.rsx-btn-primary {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1);
+}
+.rsx-scope { padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); flex: none; display: flex; flex-direction: column; gap: 5px; }
+.rsx-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rsx-key { color: var(--dsw-alias-label-secondary); font-size: 11px; flex: none; }
+.rsx-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.rsx-seg { display: inline-flex; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; overflow: hidden; }
+.rsx-seg-btn {
+  font: inherit; font-size: 11px; padding: 2px 8px; cursor: pointer;
+  background: transparent; border: 0; color: var(--dsw-alias-label-secondary);
+}
+.rsx-seg-btn + .rsx-seg-btn { border-left: 1px solid var(--dsw-alias-border-l1); }
+.rsx-seg-btn-on { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-weight: 600; }
+.rsx-select {
+  font: inherit; font-size: 11px; max-width: 100%; min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; padding: 2px 4px;
+}
+.rsx-hint { color: var(--dsw-alias-state-warn-primary); font-size: 11px; }
+.rsx-list { flex: 1; min-height: 0; overflow: auto; padding: 4px 6px 6px; }
+.rsx-row {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%;
+  padding: 7px 6px; border-radius: 7px; border: 1px solid transparent;
+  cursor: pointer; text-align: left; background: transparent;
+}
+.rsx-row:hover { background: var(--dsw-alias-bg-layer-2); }
+.rsx-row:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.rsx-row-on { border-color: var(--dsw-alias-border-l2); }
+.rsx-id {
+  flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 5px; padding: 0 5px; margin-top: 1px;
+}
+.rsx-item { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rsx-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rsx-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  font-size: 11px; color: var(--dsw-alias-label-secondary);
+}
+.rsx-chip { border-radius: 999px; padding: 0 6px; background: var(--dsw-alias-bg-layer-2); }
+.rsx-chip-done { color: var(--dsw-alias-state-success-primary); }
+.rsx-chip-run { color: var(--dsw-alias-state-warn-primary); }
+.rsx-chip-bind { color: var(--dsw-alias-brand-primary); }
+.rsx-warn { color: var(--dsw-alias-state-warn-primary); }
+.rsx-ok { color: var(--dsw-alias-state-success-primary); }
+.rsx-actions { flex: none; display: flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.rsx-row:hover .rsx-actions, .rsx-row:focus-within .rsx-actions { opacity: 1; }
+.rsx-row-on .rsx-actions { opacity: 1; }
+.rsx-tok { font-variant-numeric: tabular-nums; }
+.rsx-foot {
+  border-top: 1px solid var(--dsw-alias-border-l1); padding: 8px 10px;
+  display: flex; gap: 6px; align-items: center; flex: none;
+}
+.rsx-input {
+  flex: 1; min-width: 0; font: inherit; font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px;
+  padding: 5px 8px; outline: none;
+}
+.rsx-input:focus { border-color: var(--dsw-alias-brand-primary); }
+.rsx-msg { padding: 0 10px 8px; font-size: 11px; word-break: break-all; flex: none; }
+.rsx-msg-ok { color: var(--dsw-alias-state-success-primary); }
+.rsx-msg-error { color: var(--dsw-alias-state-error-primary); }
+.rsx-empty { padding: 16px 10px; text-align: center; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.rsx-empty-line { margin-top: 4px; font-size: 11px; opacity: .8; }
+.rsx-dock {
+  position: fixed; top: 0; right: 0; bottom: 0; width: 340px; max-width: 100vw;
+  z-index: 30; display: flex; flex-direction: column;
+  background: var(--dsw-alias-bg-base);
+  border-left: 1px solid var(--dsw-alias-border-l2);
+  box-shadow: -8px 0 28px rgba(0,0,0,.14);
+}
+.rsx-tab {
+  position: fixed; right: 0; top: 42%; z-index: 30;
+  display: inline-flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 10px 6px; border-radius: 10px 0 0 10px; cursor: pointer;
+  background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1));
+  border: 1px solid var(--dsw-alias-border-l2); border-right: 0;
+  box-shadow: -4px 0 16px rgba(0,0,0,.16);
+  color: var(--dsw-alias-label-primary); font: inherit; font-size: 11px;
+}
+.rsx-tab:hover { border-color: var(--dsw-alias-brand-primary); }
+.rsx-picker {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  background: var(--dsw-alias-bg-base); z-index: 2;
+}
+.rsx-picker-head {
+  display: flex; align-items: center; gap: 6px; padding: 8px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1); font-weight: 600; font-size: 12px;
+}
+.rsx-picker-path {
+  padding: 6px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; color: var(--dsw-alias-label-secondary);
+  border-bottom: 1px solid var(--dsw-alias-border-l1); word-break: break-all;
+}
+.rsx-picker-list { flex: 1; min-height: 0; overflow: auto; padding: 4px 6px; }
+.rsx-picker-row {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 5px 7px; border-radius: 6px; border: 0; background: transparent;
+  font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary);
+  cursor: pointer; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rsx-picker-row:hover { background: var(--dsw-alias-bg-layer-2); }
+.rsx-picker-note { padding: 10px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.rsx-picker-foot {
+  display: flex; gap: 6px; padding: 8px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+`
+
+    const el = (tag, props, ...children) => h(tag, props, ...children)
+
+    const statusClass = (status) => {
+      if (!status) return 'rsx-chip'
+      if (status.includes('✅')) return 'rsx-chip rsx-chip-done'
+      if (status.includes('🔄')) return 'rsx-chip rsx-chip-run'
+      return 'rsx-chip'
+    }
+
+    const basename = (path) => String(path ?? '').split('/').filter(Boolean).pop() ?? ''
+
+    /* --------------------------------------------------------------- icon -- */
+
+    const icon = (size) =>
+      h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true, style: { display: 'block' } },
+        h('rect', { x: 2.5, y: 2, width: 11, height: 12, rx: 2, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M5 5.5h6M5 8h6M5 10.5h3.5', stroke: 'currentColor', strokeWidth: 1.1, strokeLinecap: 'round' }),
+      )
+
+    /* -------------------------------------------------------------- helpers -- */
+
+    /** Every Bot and group chat the panel can aim at, as flat rows. */
+    const targetsOf = (team) => {
+      if (!team) return []
+      const bots = Array.isArray(team.bots) ? team.bots : []
+      const rooms = Array.isArray(team.rooms) ? team.rooms : []
+      return [
+        ...bots.map((bot) => ({ id: bot.id, name: bot.name || bot.id, kind: 'bot', workDir: bot.workDir ?? '', sessionId: bot.sessionId, parts: bot.parts ?? [] })),
+        ...rooms.map((room) => ({ id: room.id, name: room.name || room.id, kind: 'room', workDir: room.workDir ?? '', sessionId: room.sessionId, parts: room.parts ?? [] })),
+      ]
+    }
+
+    /** Which Bot (or group) the Session on screen belongs to, if any. */
+    const targetOfSession = (targets, sessionId) => {
+      if (!sessionId) return undefined
+      const hit = targets.find((target) => target.sessionId === sessionId)
+      if (hit) return hit
+      return targets.find((target) => Array.isArray(target.parts) && target.parts.includes(sessionId))
+    }
+
+    /** Last path segment of a directory path. */
+    const parentOf = (path) => {
+      if (typeof path !== 'string') return ''
+      const trimmed = path.replace(/[\\/]+$/, '')
+      const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+      return cut > 0 ? trimmed.slice(0, cut) : ''
+    }
+
+    /** `…/reqs/0007-标签创建` — the folder is one requirement, not a project. */
+    const looksLikeRequirement = (path) => typeof path === 'string' && /[\\/]\d{3,6}(?:[-_\s].*)?$/.test(path.replace(/[\\/]+$/, ''))
+
+    /**
+     * Read the requirement list for the Bot's folder. When that folder is
+     * itself a requirement directory, the list comes from its parent — the
+     * requirement index sits one level up — while the Bot keeps working in the
+     * requirement folder. Falls back to the folder itself when the parent has
+     * no requirements to show.
+     */
+    async function loadRequirements(project) {
+      const candidates = []
+      if (looksLikeRequirement(project)) {
+        const parent = parentOf(project)
+        const grandparent = parentOf(parent)
+        if (parent) candidates.push(parent)
+        if (grandparent) candidates.push(grandparent)
+      }
+      for (const candidate of candidates) {
+        try {
+          const snapshot = await rpc('state', { project: candidate })
+          if (snapshot && snapshot.reqsRootExists && Array.isArray(snapshot.reqs) && snapshot.reqs.length) {
+            return { project: candidate, snapshot }
+          }
+        } catch {
+          /* an unreadable level simply means trying the next one up */
+        }
+      }
+      return { project, snapshot: await rpc('state', { project }) }
+    }
+
+    /** Provider tokens in the compact shape DS Bot uses for its own badge. */
+    const formatTokens = (count) => {
+      const n = Number(count) || 0
+      if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+      if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`
+      return String(n)
+    }
+
+    /**
+     * Token totals per working folder, folded from the live Session list's
+     * `tokenUsage` projection (provider-reported, whole log). One requirement
+     * is one folder, so a folder's total is that requirement's spend.
+     */
+    function useFolderUsage() {
+      const service = optional('sessions')
+      const store = service && service.list ? service.list : null
+      const read = () => {
+        try {
+          return store?.getSnapshot?.() ?? null
+        } catch {
+          return null
+        }
+      }
+      const [list, setList] = React.useState(read)
+      React.useEffect(() => {
+        if (!store?.subscribe) return undefined
+        setList(read())
+        return store.subscribe(() => setList(read()))
+      }, [store])
+
+      return React.useMemo(() => {
+        const rows = []
+        if (!list || !Array.isArray(list.ids)) return rows
+        for (const id of list.ids) {
+          const summary = list.byId ? list.byId[id] : undefined
+          const cwd = summary && typeof summary.cwd === 'string' ? summary.cwd : ''
+          if (!cwd) continue
+          const usage =
+            (list.projectionsBySession && list.projectionsBySession[id]
+              ? list.projectionsBySession[id].values?.tokenUsage
+              : undefined) ?? summary?.projectionValues?.tokenUsage
+          if (!usage) continue
+          const cacheRead = usage.cacheReadTokens ?? 0
+          const input = (usage.uncachedInputTokens ?? 0) + cacheRead + (usage.cacheWriteTokens ?? 0)
+          const output = usage.outputTokens ?? 0
+          if (input + output === 0) continue
+          rows.push({ cwd, input, output, cacheRead, total: input + output, at: Number(summary?.updatedAt ?? 0) })
+        }
+        return rows
+      }, [list])
+    }
+
+    /* -------------------------------------------------------------- panel -- */
+
+    /**
+     * The sidebar tab. Registered through `ctx.betterSidebar`, so it renders in
+     * DSH's own right column next to Files / Changes / Tasks.
+     */
+    function ReqPanel(props) {
+      const scope = props?.scope ?? {}
+      const sessionId = typeof scope.sessionId === 'string' && scope.sessionId
+        ? scope.sessionId
+        : (typeof props?.sessionId === 'string' ? props.sessionId : '')
+      const cwdHint = typeof scope.cwd === 'string' && scope.cwd
+        ? scope.cwd
+        : (typeof props?.cwd === 'string' ? props.cwd : '')
+
+      const [dict, setDict] = React.useState(() => pickDict())
+      const [mode, setMode] = React.useState(() => (readStored(MODE_KEY, 'auto') === 'fixed' ? 'fixed' : 'auto'))
+      const [fixedBotId, setFixedBotId] = React.useState(() => String(readStored(FIXED_KEY, '') || ''))
+      const [bindings, setBindings] = React.useState(() => {
+        const stored = readStored(BIND_KEY, {})
+        return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {}
+      })
+      const [team, setTeam] = React.useState(null)
+      const [project, setProject] = React.useState('')
+      // The folder the requirement list is read from: the project itself, or the
+      // `reqs/` parent when the Bot's folder *is* one requirement (one
+      // requirement = one folder = one Session, so the index lives one level up).
+      const [listProject, setListProject] = React.useState('')
+      const [snapshot, setSnapshot] = React.useState(null)
+      const [loading, setLoading] = React.useState(false)
+      const [busy, setBusy] = React.useState('')
+      const [message, setMessage] = React.useState(null)
+      const [draft, setDraft] = React.useState('')
+      const [picker, setPicker] = React.useState(null)
+
+      React.useEffect(() => {
+        const locale = optional('locale')
+        const sync = () => setDict(pickDict())
+        if (!locale?.subscribe) return undefined
+        sync()
+        return locale.subscribe(sync)
+      }, [])
+
+      React.useEffect(() => {
+        writeStored(MODE_KEY, mode)
+      }, [mode])
+
+      React.useEffect(() => {
+        writeStored(FIXED_KEY, fixedBotId)
+      }, [fixedBotId])
+
+      React.useEffect(() => {
+        writeStored(BIND_KEY, bindings)
+      }, [bindings])
+
+      const targets = React.useMemo(() => targetsOf(team), [team])
+      const current = React.useMemo(() => targetOfSession(targets, sessionId), [targets, sessionId])
+      const folderUsage = useFolderUsage()
+
+      // Fixed mode needs a Bot to aim at: adopt the first one the first time the
+      // panel sees the team, so a switch to Fixed mode is never a dead end.
+      React.useEffect(() => {
+        if (mode !== 'fixed' || fixedBotId) return
+        const first = targets.find((target) => target.kind === 'bot') ?? targets[0]
+        if (first) setFixedBotId(first.id)
+      }, [mode, fixedBotId, targets])
+
+      /* ----------------------------------------------------------- loading -- */
+
+      const loadTeam = React.useCallback(async () => {
+        try {
+          const value = await botApi('state', {})
+          setTeam(value && typeof value === 'object' ? value : null)
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${pickDict().failed}${errorText(error)}` })
+        }
+      }, [])
+
+      const refresh = React.useCallback(async () => {
+        setLoading(true)
+        try {
+          const resolved = await rpc('project', { sessionId, cwd: cwdHint })
+          const next = resolved?.project ?? ''
+          setProject(next)
+          if (next) {
+            const loaded = await loadRequirements(next)
+            setListProject(loaded.project)
+            setSnapshot(loaded.snapshot)
+          } else {
+            setListProject('')
+            setSnapshot(null)
+          }
+          setMessage((currentMessage) => (currentMessage && currentMessage.kind === 'error' ? null : currentMessage))
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${pickDict().failed}${errorText(error)}` })
+        } finally {
+          setLoading(false)
+        }
+      }, [sessionId, cwdHint])
+
+      React.useEffect(() => {
+        void loadTeam()
+        void refresh()
+      }, [loadTeam, refresh])
+
+      /* ------------------------------------------------------ target rules -- */
+
+      /** The Bot a requirement is bound to: the browser map wins, then the Host. */
+      const boundIdOf = (req) => (req ? bindings[req.path] || req.boundBotId || '' : '')
+
+      /** The Bot a click on `req` moves: its own binding, else the panel mode. */
+      const targetFor = (req) => {
+        const boundId = boundIdOf(req)
+        if (boundId) {
+          const bound = targets.find((target) => target.id === boundId)
+          if (bound) return bound
+        }
+        if (mode === 'fixed') return targets.find((target) => target.id === fixedBotId)
+        return current
+      }
+
+      /** One requirement = one directory: a directory requirement opens on
+       *  itself unless the user pointed it somewhere else. */
+      const defaultWorkdirOf = (req) => req.defaultWorkdir || (req.kind === 'dir' ? req.path : listProject || project)
+
+      /** Provider tokens spent in one requirement's folder, or null when none. */
+      const tokenUseOf = (req) => {
+        const path = req && typeof req.path === 'string' ? req.path : ''
+        if (!path) return null
+        const prefix = path.endsWith('/') ? path : `${path}/`
+        let input = 0
+        let output = 0
+        let cacheRead = 0
+        let sessions = 0
+        for (const row of folderUsage) {
+          if (row.cwd !== path && !row.cwd.startsWith(prefix)) continue
+          input += row.input
+          output += row.output
+          cacheRead += row.cacheRead
+          sessions += 1
+        }
+        if (!sessions) return null
+        return { input, output, cacheRead, sessions, total: input + output }
+      }
+      const workdirOf = (req) => req.workdir || defaultWorkdirOf(req)
+
+      /* -------------------------------------------------------- directory -- */
+
+      const loadListing = async (path) => {
+        const ui = optional('uiWorkspace')
+        if (!ui?.listDirectory) {
+          setPicker((now) => (now ? { ...now, loading: false, error: pickDict().noDirectoryService } : now))
+          return
+        }
+        setPicker((now) => (now ? { ...now, loading: true, error: '' } : now))
+        try {
+          const listing = await ui.listDirectory(path || undefined)
+          if (!listing || typeof listing.path !== 'string' || !Array.isArray(listing.entries)) {
+            throw new Error(pickDict().noDirectoryService)
+          }
+          setPicker((now) => (now ? { ...now, loading: false, path: listing.path, listing, error: '' } : now))
+        } catch (error) {
+          setPicker((now) => (now ? { ...now, loading: false, error: errorText(error) } : now))
+        }
+      }
+
+      const openPicker = (reqPath) => {
+        const start = project
+        setPicker({ reqPath, path: start, listing: null, loading: true, error: '' })
+        void loadListing(start)
+      }
+
+      /* ----------------------------------------------------------- actions -- */
+
+      /** Move one Bot's working folder to the requirement; DS Bot follows it. */
+      const open = async (req) => {
+        if (busy) return
+        const target = targetFor(req)
+        if (!target) {
+          setMessage({ kind: 'error', text: dict.noTarget })
+          return
+        }
+        const workdir = workdirOf(req)
+        if (!workdir) {
+          setMessage({ kind: 'error', text: dict.noProject })
+          return
+        }
+        if (target.workDir === workdir) {
+          setMessage({ kind: 'ok', text: `${target.name} · ${dict.already}` })
+          return
+        }
+        setBusy(req.path)
+        setMessage(null)
+        try {
+          await botApi('update-bot', { id: target.id, workDir: workdir })
+          await loadTeam()
+          setMessage({ kind: 'ok', text: `${dict.moved} ${target.name} ${dict.movedTo} ${basename(workdir)}` })
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${dict.failed}${errorText(error)}` })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const bind = (req, target) => {
+        if (!target) {
+          setMessage({ kind: 'error', text: dict.noTarget })
+          return
+        }
+        setBindings((now) => ({ ...now, [req.path]: target.id }))
+        setMessage({ kind: 'ok', text: `${dict.bindTo} ${target.name}` })
+      }
+
+      const unbind = (req) => {
+        setBindings((now) => {
+          const next = { ...now }
+          delete next[req.path]
+          return next
+        })
+        setMessage(null)
+      }
+
+      const applyPicker = async (path) => {
+        const picked = picker
+        setPicker(null)
+        if (!picked || !path) return
+        try {
+          await rpc('setWorkdir', { reqPath: picked.reqPath, workdir: path })
+          setSnapshot(await rpc('state', { project: listProject || project }))
+          setMessage({ kind: 'ok', text: `${dict.workdir} → ${path}` })
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${dict.failed}${errorText(error)}` })
+        }
+      }
+
+      const resetWorkdir = async (req) => {
+        setMessage(null)
+        try {
+          await rpc('setWorkdir', { reqPath: req.path, workdir: '' })
+          setSnapshot(await rpc('state', { project: listProject || project }))
+          setMessage({ kind: 'ok', text: `${dict.resetDone2} ${basename(defaultWorkdirOf(req))}` })
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${dict.failed}${errorText(error)}` })
+        }
+      }
+
+      const create = async () => {
+        const title = draft.trim()
+        if (!title || busy) return
+        if (!snapshot || !snapshot.reqsRoot) {
+          setMessage({ kind: 'error', text: `${dict.failed}requirements root unknown` })
+          return
+        }
+        setBusy('create')
+        setMessage(null)
+        try {
+          const created = await rpc('create', { project: listProject || project, root: snapshot.reqsRoot, title })
+          setDraft('')
+          setSnapshot(await rpc('state', { project: listProject || project }))
+          setMessage({ kind: 'ok', text: `${dict.created} ${created.directory}` })
+        } catch (error) {
+          setMessage({ kind: 'error', text: `${dict.failed}${errorText(error)}` })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      /* ------------------------------------------------------------ render -- */
+
+      const row = (req) => {
+        const target = targetFor(req)
+        const workdir = workdirOf(req)
+        const boundId = boundIdOf(req)
+        const landed = Boolean(target && target.workDir && target.workDir === workdir)
+        const meta = []
+        meta.push(el('span', { key: 'status', className: statusClass(req.status) }, req.status || '—'))
+        if (req.todo && req.todo.total) {
+          meta.push(el('span', { key: 'todo' }, `${dict.progress} ${req.todo.done}/${req.todo.total}`))
+        }
+        if (req.kind === 'dir' && !req.files.reqs) {
+          meta.push(el('span', { key: 'skel', className: 'rsx-warn' }, dict.skeleton))
+        }
+        if (target) {
+          meta.push(
+            el(
+              'span',
+              { key: 'bot', className: boundId ? 'rsx-chip rsx-chip-bind' : 'rsx-chip', title: workdir },
+              `${boundId ? '⚭ ' : ''}${target.name}`,
+            ),
+          )
+        }
+        if (landed) meta.push(el('span', { key: 'here', className: 'rsx-ok' }, '✓'))
+        const tokenUse = tokenUseOf(req)
+        if (tokenUse) {
+          meta.push(
+            el(
+              'span',
+              {
+                key: 'tok',
+                className: 'rsx-chip rsx-tok',
+                title: `${dict.tokensIn} ${formatTokens(tokenUse.input)} · ${dict.tokensOut} ${formatTokens(tokenUse.output)} · ${dict.tokensCache} ${formatTokens(tokenUse.cacheRead)} · ${tokenUse.sessions} ${dict.tokensSessions}`,
+              },
+              `${formatTokens(tokenUse.total)} ${dict.tokensUnit}`,
+            ),
+          )
+        }
+
+        return el(
+          'div',
+          {
+            key: req.path,
+            className: landed ? 'rsx-row rsx-row-on' : 'rsx-row',
+            role: 'button',
+            tabIndex: 0,
+            title: `${req.path}\n${dict.workdir}: ${workdir}`,
+            onClick: () => void open(req),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                void open(req)
+              }
+            },
+          },
+          el('span', { className: 'rsx-id' }, req.id),
+          el(
+            'span',
+            { className: 'rsx-item' },
+            el('span', { className: 'rsx-name' }, req.title || req.name),
+            el('span', { className: 'rsx-meta' }, ...meta),
+          ),
+          el(
+            'span',
+            { className: 'rsx-actions' },
+            boundId
+              ? el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rsx-btn',
+                    title: dict.unbind,
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      unbind(req)
+                    },
+                  },
+                  '⚭',
+                )
+              : el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rsx-btn',
+                    title: `${dict.bindTo} ${target ? target.name : '—'}`,
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      bind(req, target)
+                    },
+                    disabled: !target,
+                  },
+                  '⚭',
+                ),
+            req.workdir && req.workdir !== defaultWorkdirOf(req)
+              ? el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rsx-btn',
+                    title: dict.reset,
+                    onClick: (event) => {
+                      event.stopPropagation()
+                      void resetWorkdir(req)
+                    },
+                  },
+                  '⟲',
+                )
+              : null,
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'rsx-btn',
+                title: dict.workdir,
+                onClick: (event) => {
+                  event.stopPropagation()
+                  openPicker(req.path)
+                },
+              },
+              '↧',
+            ),
+          ),
+        )
+      }
+
+      const body = () => {
+        if (!project) return el('div', { className: 'rsx-empty' }, dict.noProject)
+        if (loading && !snapshot) return el('div', { className: 'rsx-empty' }, dict.loading)
+        if (!snapshot) return el('div', { className: 'rsx-empty' }, '')
+        if (!snapshot.reqs.length) {
+          return el('div', { className: 'rsx-empty' }, dict.empty, el('div', { className: 'rsx-empty-line' }, dict.emptyHint))
+        }
+        // Without DS Bot the list is still worth reading; only the switch is
+        // unavailable, so say that instead of hiding every requirement.
+        const rows = snapshot.reqs.map(row)
+        return team ? rows : [el('div', { className: 'rsx-empty-line' }, dict.noTeam), ...rows]
+      }
+
+      const pickerLayer = picker
+        ? el(
+            'div',
+            { className: 'rsx-picker' },
+            el(
+              'div',
+              { className: 'rsx-picker-head' },
+              dict.pickerTitle,
+              el('span', { className: 'rsx-spacer' }),
+              el('button', { type: 'button', className: 'rsx-btn', onClick: () => setPicker(null) }, dict.cancel),
+            ),
+            el('div', { className: 'rsx-picker-path' }, picker.path || '…'),
+            el(
+              'div',
+              { className: 'rsx-picker-list' },
+              picker.loading
+                ? el('div', { className: 'rsx-picker-note' }, dict.loading)
+                : picker.error
+                  ? el('div', { className: 'rsx-picker-note' }, `${dict.listingFailed}${picker.error}`)
+                  : el(
+                      React.Fragment,
+                      null,
+                      picker.listing && picker.listing.crumbs.length > 1
+                        ? el(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'rsx-picker-row',
+                              onClick: () => void loadListing(picker.listing.crumbs[picker.listing.crumbs.length - 2].path),
+                            },
+                            '↰',
+                            el('span', null, dict.parent),
+                          )
+                        : null,
+                      ...(picker.listing && picker.listing.entries.length
+                        ? picker.listing.entries
+                            .filter((entry) => !entry.hidden)
+                            .map((entry) =>
+                              el(
+                                'button',
+                                {
+                                  key: entry.path,
+                                  type: 'button',
+                                  className: 'rsx-picker-row',
+                                  title: entry.path,
+                                  onClick: () => void loadListing(entry.path),
+                                },
+                                '📁',
+                                el('span', null, entry.name),
+                              ),
+                            )
+                        : [el('div', { key: 'empty', className: 'rsx-picker-note' }, dict.listingEmpty)]),
+                    ),
+            ),
+            el(
+              'div',
+              { className: 'rsx-picker-foot' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rsx-btn rsx-btn-primary',
+                  onClick: () => void applyPicker(picker.path),
+                  disabled: picker.loading || Boolean(picker.error),
+                },
+                dict.choose,
+              ),
+              el('span', { className: 'rsx-value', title: picker.path, style: { flex: 1 } }, picker.path),
+            ),
+          )
+        : null
+
+      const fixedTarget = targets.find((target) => target.id === fixedBotId)
+      const autoLabel = mode === 'auto'
+        ? (current ? `${dict.autoFollow} · ${current.name}` : dict.autoUnknown)
+        : (fixedTarget ? fixedTarget.name : dict.pickBot)
+      const autoWarn = mode === 'auto' ? !current : !fixedTarget
+      const count = snapshot ? snapshot.reqs.length : 0
+
+      const botSelect = () => {
+        const options = []
+        const bots = targets.filter((target) => target.kind === 'bot')
+        const rooms = targets.filter((target) => target.kind === 'room')
+        if (bots.length) {
+          options.push(
+            el(
+              'optgroup',
+              { key: 'bots', label: 'Bots' },
+              ...bots.map((target) => el('option', { key: target.id, value: target.id }, target.name)),
+            ),
+          )
+        }
+        if (rooms.length) {
+          options.push(
+            el(
+              'optgroup',
+              { key: 'rooms', label: 'Groups' },
+              ...rooms.map((target) => el('option', { key: target.id, value: target.id }, target.name)),
+            ),
+          )
+        }
+        return el(
+          'select',
+          {
+            className: 'rsx-select',
+            value: fixedBotId,
+            onChange: (event) => setFixedBotId(event.target.value),
+            title: dict.pickBot,
+          },
+          ...options,
+        )
+      }
+
+      const content = body()
+
+      return el(
+        'div',
+        { className: 'rsx-panel' },
+        el('style', null, CSS),
+        el(
+          'div',
+          { className: 'rsx-head' },
+          icon(15),
+          el('span', { className: 'rsx-title' }, dict.title),
+          el('span', { className: 'rsx-count' }, String(count)),
+          el('span', { className: 'rsx-spacer' }),
+          el(
+            'button',
+            { type: 'button', className: 'rsx-btn', title: dict.refresh, onClick: () => { void loadTeam(); void refresh() }, disabled: loading },
+            loading ? '…' : '⟳',
+          ),
+          typeof props?.onCollapse === 'function'
+            ? el('button', { type: 'button', className: 'rsx-btn', title: dict.collapse, onClick: () => props.onCollapse() }, '»')
+            : null,
+        ),
+        el(
+          'div',
+          { className: 'rsx-scope' },
+          el(
+            'div',
+            { className: 'rsx-line' },
+            el('span', { className: 'rsx-key' }, dict.mode),
+            el(
+              'span',
+              { className: 'rsx-seg' },
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: mode === 'auto' ? 'rsx-seg-btn rsx-seg-btn-on' : 'rsx-seg-btn',
+                  onClick: () => setMode('auto'),
+                },
+                dict.modeAuto,
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  className: mode === 'fixed' ? 'rsx-seg-btn rsx-seg-btn-on' : 'rsx-seg-btn',
+                  onClick: () => setMode('fixed'),
+                },
+                dict.modeFixed,
+              ),
+            ),
+            mode === 'fixed' ? botSelect() : null,
+          ),
+          el(
+            'div',
+            { className: 'rsx-line' },
+            el('span', { className: 'rsx-key' }, '→'),
+            el('span', { className: autoWarn ? 'rsx-hint' : 'rsx-value' }, autoLabel),
+          ),
+          el(
+            'div',
+            { className: 'rsx-line' },
+            el('span', { className: 'rsx-key' }, dict.project),
+            el('span', { className: 'rsx-value', title: project }, project || '—'),
+          ),
+          // The Bot sits in one requirement; the list is read from the parent,
+          // so say where the rows come from instead of leaving it implicit.
+          listProject && listProject !== project
+            ? el(
+                'div',
+                { className: 'rsx-line' },
+                el('span', { className: 'rsx-key' }, dict.indexRoot),
+                el('span', { className: 'rsx-value', title: listProject }, basename(listProject)),
+              )
+            : null,
+        ),
+        el('div', { className: 'rsx-list' }, ...(Array.isArray(content) ? content : [content])),
+        message ? el('div', { className: `rsx-msg rsx-msg-${message.kind}` }, message.text) : null,
+        el(
+          'div',
+          { className: 'rsx-foot' },
+          el('input', {
+            className: 'rsx-input',
+            value: draft,
+            placeholder: dict.newPlaceholder,
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault()
+                void create()
+              }
+            },
+            disabled: !project || busy === 'create',
+          }),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'rsx-btn rsx-btn-primary',
+              onClick: () => void create(),
+              disabled: !draft.trim() || !project || Boolean(busy),
+            },
+            busy === 'create' ? dict.creating : dict.create,
+          ),
+        ),
+        pickerLayer,
+      )
+    }
+
+
+    /**
+     * The docked panel, for pages that draw their own layout instead of DSH's
+     * right column (the DS Bot page does: its panel system is DS Bot's own, so
+     * a sidebar tab has no seat there). Collapsed it is a thin tab on the right
+     * edge; expanded it is the very same panel, following the most recent
+     * Session so auto mode still finds the Bot on screen.
+     */
+    function ReqDock(props) {
+      const [expanded, setExpanded] = React.useState(() => readStored(DOCK_KEY, { expanded: false }).expanded === true)
+
+      React.useEffect(() => {
+        writeStored(DOCK_KEY, { expanded })
+      }, [expanded])
+
+      const useSessions = typeof props?.useSessions === 'function' ? props.useSessions : null
+      const selectLatest = (state) => {
+        if (!state || !Array.isArray(state.ids)) return ''
+        let best = ''
+        let bestAt = -1
+        for (const id of state.ids) {
+          const summary = state.byId?.[id]
+          if (!summary || summary.removed || summary.origin === 'subagent') continue
+          const at = Number(summary.updatedAt ?? 0)
+          if (at > bestAt) {
+            best = id
+            bestAt = at
+          }
+        }
+        return best
+      }
+      const latestSessionId = useSessions ? useSessions(selectLatest) : ''
+      const latestCwd = useSessions
+        ? useSessions((state) => {
+            const id = selectLatest(state)
+            const summary = id ? state.byId?.[id] : undefined
+            return typeof summary?.cwd === 'string' ? summary.cwd : ''
+          })
+        : ''
+
+      /**
+       * The DS Bot page keeps DSH's right column out of sight (and draws no
+       * button for it), but the column still renders once it is open. So the
+       * tab calls the sidebar's own open instead of standing a second panel up:
+       * the same 需求 tab appears in DSH's right column, exactly as on the
+       * classic page. A profile without Better Sidebar falls back to the
+       * docked panel.
+       */
+      const summon = () => {
+        const sidebar = optional('betterSidebar')
+        const column = optional('sidebarRight')
+        const scope = latestSessionId ? { sessionId: latestSessionId, cwd: latestCwd } : undefined
+        let opened = false
+        try {
+          column?.show?.(latestSessionId || undefined)
+        } catch {
+          /* naming the session is a convenience */
+        }
+        try {
+          if (sidebar?.openTab) {
+            sidebar.openTab({ type: ENTRY_ID, title: pickDict().title, target: 'right' }, scope)
+            opened = true
+          }
+        } catch {
+          opened = false
+        }
+        if (!opened) {
+          try {
+            column?.openTab?.(ENTRY_ID, {})
+            opened = true
+          } catch {
+            opened = false
+          }
+        }
+        // Opening a tab focuses it; the column itself may still sit collapsed
+        // to its rail, which is what "the tab is there but unreachable" means.
+        try {
+          if (opened && column?.isExpanded && column.isExpanded() === false) column.toggleExpanded()
+        } catch {
+          /* the column refused to expand; the tab still opened */
+        }
+        if (!opened) setExpanded(true)
+      }
+
+      if (!expanded) {
+        return el(
+          'button',
+          {
+            type: 'button',
+            className: 'rsx-tab',
+            title: pickDict().expand,
+            onClick: summon,
+            // Inline as well as the class: the guide capsule DSH draws for a
+            // registered tab type sits in a different corner, and this control
+            // has to stay a tall strip on the right edge whatever the shell CSS.
+            style: {
+              position: 'fixed',
+              top: '42%',
+              right: 0,
+              left: 'auto',
+              bottom: 'auto',
+              zIndex: 2147483000,
+              display: 'inline-flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 4,
+              padding: '10px 6px',
+              borderRadius: '10px 0 0 10px',
+              cursor: 'pointer',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35))',
+              borderRight: 0,
+              background: 'var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1, #1b1b1d))',
+              color: 'var(--dsw-alias-label-primary, #eaeaea)',
+              font: 'inherit',
+              fontSize: 11,
+              boxShadow: '-4px 0 16px rgba(0,0,0,.2)',
+            },
+          },
+          icon(15),
+          el('span', null, pickDict().title),
+        )
+      }
+
+      return el(
+        'div',
+        {
+          className: 'rsx-dock',
+          style: {
+            position: 'fixed',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: 340,
+            maxWidth: '100vw',
+            zIndex: 2147483000,
+            display: 'flex',
+            flexDirection: 'column',
+            background: 'var(--dsw-alias-bg-base, #141416)',
+            borderLeft: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35))',
+            boxShadow: '-8px 0 28px rgba(0,0,0,.24)',
+            color: 'var(--dsw-alias-label-primary, #eaeaea)',
+          },
+        },
+        el(ReqPanel, {
+          sessionId: latestSessionId,
+          cwd: latestCwd,
+          onCollapse: () => setExpanded(false),
+        }),
+      )
+    }
+
+    /* -------------------------------------------------------------- plugin -- */
+
+    /**
+     * Register the tab as soon as the sidebar service exists. Cordis plugins can
+     * be activated before the host that provides a service they need, so the
+     * registration is retried on a short timer and disposed with the fiber.
+     */
+    const installTab = () => {
+      const sidebar = optional('betterSidebar')
+      if (!sidebar?.registerTab) return null
+      return sidebar.registerTab({
+        id: ENTRY_ID,
+        title: () => pickDict().title,
+        description: () => pickDict().description,
+        icon: (size) => icon(size ?? 15),
+        order: 60,
+        single: true,
+        component: ReqPanel,
+      })
+    }
+
+    /** Mount the docked panel into the frame-wide overlay list slot. */
+    const installDock = () => {
+      const slots = optional('slots')
+      if (!slots?.inject || !slots?.register) return null
+      return slots.inject('shell.overlay', () =>
+        slots.register(
+          {
+            name: 'shell.overlay',
+            id: 'req-switcher-dock',
+            order: 200,
+            label: () => pickDict().title,
+          },
+          ReqDock,
+        ),
+      )
+    }
+
+    return {
+      apply(ctx) {
+        pluginCtx = ctx
+        let disposeTab = null
+        let disposeDock = null
+        let timer = null
+        let ticks = 0
+
+        // Both entries mount the same panel: the sidebar tab where DSH draws its
+        // right column, the docked panel everywhere else (the DS Bot page).
+        const attempt = () => {
+          if (!disposeTab) {
+            const dispose = installTab()
+            if (dispose) disposeTab = dispose
+          }
+          if (!disposeDock) {
+            const dispose = installDock()
+            if (dispose) disposeDock = dispose
+          }
+          return Boolean(disposeTab && disposeDock)
+        }
+
+        if (!attempt()) {
+          timer = setInterval(() => {
+            ticks += 1
+            // The dock needs no third-party service, the tab needs Better
+            // Sidebar: keep trying for a while, then settle for what mounted.
+            if (attempt() || ticks > 60) {
+              clearInterval(timer)
+              timer = null
+            }
+          }, 500)
+        }
+
+        ctx.effect(() => () => {
+          if (timer !== null) clearInterval(timer)
+          timer = null
+          for (const dispose of [disposeTab, disposeDock]) {
+            try {
+              dispose?.()
+            } catch {
+              /* a disposed fiber may refuse */
+            }
+          }
+          disposeTab = null
+          disposeDock = null
+        }, 'req-switcher: panel entries')
+      },
+    }
+  },
+})

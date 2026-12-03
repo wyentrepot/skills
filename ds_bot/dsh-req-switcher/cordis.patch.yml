@@ -1,0 +1,9 @@
+# dsh-req-switcher bundle patch.
+#
+# One row: the host half claims /api/req-switcher/* and the client half
+# registers the “需求” tab through ctx.betterSidebar (the tab lands in DSH's
+# right column next to Files / Changes / Tasks). A profile without Better
+# Sidebar simply never shows the tab.
+- insert:
+    - id: req-switcher
+      name: 'dsh-req-switcher'

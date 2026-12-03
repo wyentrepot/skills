@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Requirement switcher">
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="#2f6bde"/>
+  <rect x="150" y="104" width="212" height="288" rx="30" fill="#ffffff"/>
+  <rect x="182" y="150" width="54" height="54" rx="14" fill="#2f6bde" fill-opacity="0.22"/>
+  <rect x="250" y="160" width="80" height="14" rx="7" fill="#2f6bde" fill-opacity="0.55"/>
+  <rect x="250" y="184" width="52" height="12" rx="6" fill="#2f6bde" fill-opacity="0.28"/>
+  <rect x="182" y="234" width="54" height="54" rx="14" fill="#2f6bde" fill-opacity="0.16"/>
+  <rect x="250" y="244" width="80" height="14" rx="7" fill="#2f6bde" fill-opacity="0.45"/>
+  <rect x="250" y="268" width="42" height="12" rx="6" fill="#2f6bde" fill-opacity="0.22"/>
+  <rect x="182" y="318" width="54" height="40" rx="14" fill="#2f6bde" fill-opacity="0.1"/>
+  <circle cx="362" cy="362" r="62" fill="#2f6bde" stroke="#ffffff" stroke-width="16"/>
+  <path d="M362 332 L362 392 M332 362 L392 362" stroke="#ffffff" stroke-width="18" stroke-linecap="round"/>
+</svg>

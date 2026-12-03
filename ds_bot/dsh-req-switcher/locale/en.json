@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Requirements",
+    "description": "Lists a project’s requirements; a click moves the target Bot’s working folder there, so the next message opens a new part in that requirement (auto or fixed Bot, plus per-requirement binding)."
+  }
+}
