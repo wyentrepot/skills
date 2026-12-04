@@ -535,10 +535,13 @@ window.__ModuleLoader__.load({
             ? list.projectionsBySession[id].values
             : undefined
 
-          const occupancy = occupancyOf(values?.contextPressure ?? summary?.projectionValues?.contextPressure)
-          if (occupancy) pressure.set(id, occupancy)
-
           const cwd = summary && typeof summary.cwd === 'string' ? summary.cwd : ''
+
+          // Occupancy belongs to a Session, and a Session belongs to the folder
+          // it runs in: the reading is only meaningful on that folder's row.
+          const occupancy = occupancyOf(values?.contextPressure ?? summary?.projectionValues?.contextPressure)
+          if (occupancy && cwd) pressure.set(id, { ...occupancy, cwd })
+
           if (!cwd) continue
           const usage = values?.tokenUsage ?? summary?.projectionValues?.tokenUsage
           if (!usage) continue
@@ -678,16 +681,20 @@ window.__ModuleLoader__.load({
        *  itself unless the user pointed it somewhere else. */
       const defaultWorkdirOf = (req) => req.defaultWorkdir || (req.kind === 'dir' ? req.path : listProject || project)
 
-      /** Context occupancy of a Bot's Session; groups and unknown Sessions get none. */
-      const occupancyFor = (target) => {
+      /**
+       * Context occupancy to print on one requirement's row: the target Bot's
+       * Session reading, and only while that Session runs in this requirement's
+       * folder. Every other row belongs to a folder the Bot is not in, so it
+       * carries no reading at all.
+       */
+      const occupancyFor = (target, req) => {
         if (!target || target.kind !== 'bot') return null
-        const ids = [target.sessionId, ...(Array.isArray(target.parts) ? target.parts.slice().reverse() : [])]
-        for (const id of ids) {
-          if (!id) continue
-          const hit = sessionUsage.pressure.get(id)
-          if (hit) return hit
-        }
-        return null
+        const id = target.sessionId
+        const hit = id ? sessionUsage.pressure.get(id) : undefined
+        if (!hit) return null
+        const path = req && typeof req.path === 'string' ? req.path : ''
+        const prefix = path.endsWith('/') ? path : `${path}/`
+        return hit.cwd === path || (path && hit.cwd.startsWith(prefix)) ? hit : null
       }
 
       /** Provider tokens spent in one requirement's folder, or null when none. */
@@ -860,7 +867,7 @@ window.__ModuleLoader__.load({
         if (landed) meta.push(el('span', { key: 'here', className: 'rsx-ok' }, '✓'))
         // Only a Bot has a Conversation whose context fills up; groups and the
         // automatic mode's unresolved target simply carry no reading.
-        const occupancy = occupancyFor(target)
+        const occupancy = occupancyFor(target, req)
         if (occupancy) {
           meta.push(
             el(
