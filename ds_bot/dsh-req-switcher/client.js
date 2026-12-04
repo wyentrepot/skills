@@ -337,9 +337,13 @@ window.__ModuleLoader__.load({
 .rsx-item { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .rsx-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rsx-meta {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
   font-size: 11px; color: var(--dsw-alias-label-secondary);
+  overflow: hidden; white-space: nowrap;
 }
+.rsx-meta > * { flex: none; }
+/* A status is a label: one line, clipped instead of pushing the numbers away. */
+.rsx-meta .rsx-status { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
 .rsx-chip { border-radius: 999px; padding: 0 6px; background: var(--dsw-alias-bg-layer-2); }
 .rsx-chip-done { color: var(--dsw-alias-state-success-primary); }
 .rsx-chip-run { color: var(--dsw-alias-state-warn-primary); }
@@ -905,12 +909,12 @@ window.__ModuleLoader__.load({
         const workdir = workdirOf(req)
         const boundId = boundIdOf(req)
         const landed = Boolean(target && target.workDir && target.workDir === workdir)
-        // The row keeps two readings only: the requirement's state and the Bot
-        // it goes to. Delivery progress, context occupancy and token spend are
-        // per-Session detail, so they live in the hover card instead of
-        // stretching every row to two or three lines in a narrow panel.
+        // One line of readings: the requirement's state first (clipped when it
+        // runs long, a status is a label not a paragraph), then the Bot it goes
+        // to, then the two numbers that were asked for — context occupancy and
+        // the folder's token spend. Delivery progress stays in the hover card.
         const meta = []
-        meta.push(el('span', { key: 'status', className: statusClass(req.status) }, req.status || '—'))
+        meta.push(el('span', { key: 'status', className: `${statusClass(req.status)} rsx-status` }, req.status || '—'))
         if (req.kind === 'dir' && !req.files.reqs) {
           meta.push(el('span', { key: 'skel', className: 'rsx-warn' }, dict.skeleton))
         }
@@ -924,21 +928,43 @@ window.__ModuleLoader__.load({
           )
         }
         if (landed) meta.push(el('span', { key: 'here', className: 'rsx-ok' }, '✓'))
-
-        const hover = [req.path, `${dict.workdir}: ${workdir}`]
-        if (req.todo && req.todo.total) hover.push(`${dict.progress} ${req.todo.done}/${req.todo.total}`)
         // Only a Bot has a Conversation whose context fills up; groups and the
         // automatic mode's unresolved target simply carry no reading.
         const occupancy = occupancyFor(target, req)
         if (occupancy) {
-          hover.push(`${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}（${occupancy.percent}%）`)
+          meta.push(
+            el(
+              'span',
+              {
+                key: 'ctx',
+                className: occupancy.percent >= 80 ? 'rsx-chip rsx-warn' : 'rsx-chip',
+                title: `${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}`,
+              },
+              `${dict.contextShort} ${occupancy.percent}%`,
+            ),
+          )
         }
         const tokenUse = tokenUseOf(req)
         if (tokenUse) {
-          hover.push(
-            `${formatTokens(tokenUse.total)} ${dict.tokensUnit} · ${dict.tokensIn} ${formatTokens(tokenUse.input)} · ${dict.tokensOut} ${formatTokens(tokenUse.output)} · ${dict.tokensCache} ${formatTokens(tokenUse.cacheRead)} · ${tokenUse.sessions} ${dict.tokensSessions}`,
+          meta.push(
+            el(
+              'span',
+              {
+                key: 'tok',
+                className: 'rsx-chip rsx-tok',
+                title: `${dict.tokensIn} ${formatTokens(tokenUse.input)} · ${dict.tokensOut} ${formatTokens(tokenUse.output)} · ${dict.tokensCache} ${formatTokens(tokenUse.cacheRead)} · ${tokenUse.sessions} ${dict.tokensSessions}`,
+              },
+              `${formatTokens(tokenUse.total)} ${dict.tokensUnit}`,
+            ),
           )
         }
+
+        const hover = [req.path, `${dict.workdir}: ${workdir}`]
+        if (req.todo && req.todo.total) hover.push(`${dict.progress} ${req.todo.done}/${req.todo.total}`)
+        if (occupancy) {
+          hover.push(`${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}（${occupancy.percent}%）`)
+        }
+        if (tokenUse) hover.push(`${tokenUse.sessions} ${dict.tokensSessions}`)
 
         return el(
           'div',
