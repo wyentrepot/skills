@@ -1089,6 +1089,8 @@ def cmd_listener_frames(ctx, args):
         qs.append("start_time=%s" % args.start)
     if args.end:
         qs.append("end_time=%s" % args.end)
+    if getattr(args, "fields", None):
+        qs.append("fields=%s" % args.fields)
     j = listener_req("GET", "%s/indexes/%s/frames?%s" % (LISTENER_V1, args.index, "&".join(qs)), timeout=60)
     if ctx.get("json"):
         print(json.dumps(mask(j), ensure_ascii=False, indent=2))
@@ -1102,6 +1104,16 @@ def cmd_listener_frames(ctx, args):
     items = j.get("frames") or j.get("items") or j.get("entries") or []
     total = j.get("total") or len(items)
     out(ctx, "✅ %d 条（命中合计 %s）" % (len(items), total))
+    if getattr(args, "fields", None):
+        # 投影模式：响应是平铺列，不套 summary；一行一帧，列间用 | 分隔
+        cols = [c.strip() for c in args.fields.split(",") if c.strip()]
+        for f in items:
+            if not isinstance(f, dict):
+                out(ctx, "  %s" % str(f)[:300])
+                continue
+            cells = ["%s=%s" % (c, f.get(c)) for c in cols]
+            out(ctx, "  id=%s %s" % (f.get("frame_id"), " | ".join(cells)))
+        return
     for f in items:
         if not isinstance(f, dict):
             out(ctx, "  %s" % str(f)[:300])
@@ -1693,6 +1705,337 @@ def cmd_simcon_close(ctx, args):
 SIMETER_DIRECT = "/api/simeter"  # 直连面（免 Bearer；写操作只走这里）
 
 
+# --------------------------------------------------------------------------- #
+# wb bench up —— 台架开工一条命令（2026-12-04，用户口径）
+# --------------------------------------------------------------------------- #
+#
+# 用户要的语义（原话）：「ai 从头到尾只有 2 件事要做，下发一个命令查询台架状态，
+# 下发跑测试用例，不需要经过任何的思考，直白的指导 ai 做这 2 件事。」
+#
+# 所以这条命令自己跑完四个阶段，每阶段给红绿，红了报阶段号；AI 不做判断：
+#   【1】环境整备   模拟电表/集中器起来（9600），口被关过就补开
+#   【2】验 CCO↔集中器  下发 10H-F2；收到任意 1376.2 帧（确认/否认都算）即通；
+#                      没响应判 CCO 状态不对 → 发 01H-F1 复位 CCO →
+#                      等主动上报 03H-F10 或 14H-F2，任一帧即成功
+#   【3】验 STA↔模拟电表  STA 复位 → 看模拟电表是否收到查地址帧（645 0x13）
+#   【4】转常驻     只保持模拟电表与集中器常驻
+#
+# 判据出处：用户 2026-12-04 定稿（"任意一个13762帧，只要cco回复了，不管回复确认
+# 还是否认，解析出来是13762帧就算通信成功，这个你随便挑，10F2就行"）。
+
+#: 阶段 2 的探测帧：10H-F2（查档案第 1 页）。用户拍板的默认选择。
+BENCH_PROBE_AFN, BENCH_PROBE_FN = "10", "F2"
+
+#: 阶段 2 没响应时复位 CCO 用的帧：01H-F1（初始化/硬件初始化）。
+#: 出处：协议层 69_1376.2集中器本地模块接口_帧格式.md（01H 初始化：F1 硬件初始化）。
+BENCH_CCO_RESET_AFN, BENCH_CCO_RESET_FN = "01", "F1"
+
+#: 阶段 2 复位后等 CCO 主动上报的帧：03H-F10（运行模式）或 14H-F2（时钟请求）。
+BENCH_WAKE_UP_FRAMES = (("03", "F10"), ("14", "F2"))
+
+
+def _bench_stage(ctx, no, name):
+    out(ctx, "")
+    out(ctx, "【%d】%s" % (no, name))
+
+
+def _bench_ok(ctx, msg, detail=""):
+    out(ctx, "  ✅ %s%s" % (msg, ("：" + detail) if detail else ""))
+
+
+def _bench_bad(ctx, msg, detail=""):
+    out(ctx, "  ❌ %s%s" % (msg, ("：" + detail) if detail else ""))
+
+
+def _bench_simeter_up(ctx, args):
+    """阶段 1a：模拟电表服务起来并开口（9600）。"""
+    st = get(SIMETER_DIRECT + "/status", timeout=15)
+    if st.get("http_error"):
+        _bench_bad(ctx, "模拟电表服务不可达", "HTTP %s" % st.get("http_error"))
+        return False
+    ser = st.get("serial") or {}
+    if ser.get("open"):
+        _bench_ok(ctx, "模拟电表已就绪", "%s @%s" % (ser.get("port"), ser.get("baudrate")))
+        return True
+    j = post(SIMETER_DIRECT + "/open", {"mapping_id": args.simeter_mapping, "parity": "N"}, timeout=30)
+    if j.get("http_error"):
+        _bench_bad(ctx, "表口打不开", "HTTP %s（%s）" % (j.get("http_error"),
+                    json.dumps(mask(j), ensure_ascii=False)[:160]))
+        return False
+    _bench_ok(ctx, "模拟电表已打开", "mapping=%s" % args.simeter_mapping)
+    return True
+
+
+def _bench_simcon_up(ctx, args):
+    """阶段 1b：模拟集中器服务起来并开口（9600），口假死就重建。"""
+    st = get(SIMCON_DIRECT + "/status", timeout=15)
+    if st.get("http_error"):
+        _bench_bad(ctx, "模拟集中器服务不可达", "HTTP %s" % st.get("http_error"))
+        return False
+    handle = st.get("handle") if isinstance(st.get("handle"), dict) else {}
+    # 已开着的口是不是**我要的那个**：不能因为「有口开着」就当作「我要的口开着」。
+    # 2026-12-04 实测踩到：传 --simcon-mapping nosuch-port 仍判通过，因为默认口
+    # 正开着、代码提前返回，参数根本没生效过。
+    opened_mid = str(((st.get("port_identity") or {}).get("mapping_id")) or "")
+    want_mid = str(args.simcon_mapping or "")
+    if st.get("open") and str(handle.get("state") or "") != "stale":
+        if opened_mid and want_mid and opened_mid != want_mid:
+            _bench_bad(ctx, "开着的不是你要的口",
+                       "现在是 %s，你要 %s —— 先用 --simcon-mapping %s 或换回 %s"
+                       % (opened_mid, want_mid, opened_mid, opened_mid))
+            return False
+        _bench_ok(ctx, "模拟集中器已就绪", "%s（%s）" % (st.get("port"), opened_mid or "?"))
+        return True
+    if str(handle.get("state") or "") == "stale":
+        _bench_ok(ctx, "检测到模拟集中器通道假死，正在重建", str(handle.get("detail") or "")[:120])
+        post(SIMCON_DIRECT + "/close", {}, timeout=30)
+    j = post(SIMCON_DIRECT + "/open", {"mapping_id": args.simcon_mapping}, timeout=30)
+    if j.get("http_error"):
+        _bench_bad(ctx, "模拟集中器口打不开", "HTTP %s（%s）" % (j.get("http_error"),
+                    json.dumps(mask(j), ensure_ascii=False)[:160]))
+        return False
+    _bench_ok(ctx, "模拟集中器已打开", "mapping=%s" % args.simcon_mapping)
+    return True
+
+
+def _bench_probe_cco(ctx, args):
+    """阶段 2a：集中器下发 10H-F2，收到**任意** 1376.2 帧即算通信成功。
+
+    用户口径：确认、否认都算；只要是能解析出的 1376.2 帧就算通。
+    """
+    body = {"mapping_id": args.simcon_mapping,
+            "client_request_id": "bench-up-%d" % int(time.time() * 1000),
+            "send": {"afn": BENCH_PROBE_AFN, "fn": BENCH_PROBE_FN, "params": {}},
+            "expect_timeout": args.probe_timeout}
+    j = simcon_req("POST", SIMCON_V1 + "/step", body,
+                   timeout=(args.probe_timeout or 5) + 60)
+    if j.get("http_error"):
+        _bench_bad(ctx, "10H-F2 下发失败", "HTTP %s" % j.get("http_error"))
+        return False, ""
+    res = _simcon_step_result(ctx, j)
+    step = res.get("_step") or {}
+    # 用户口径：任意 1376.2 帧回来就算通，确认/否认不论。
+    # 判据落在「对端确实回了帧」上——matched 非空即 CCO 回了能解析的 1376.2 帧；
+    # received_hex 是有帧来源的实况（两者任一成立都算通）。
+    matched = step.get("matched")          # 实机为 hex 字符串（命中帧原文）
+    got = step.get("received_hex") or []
+    if matched:
+        hexs = matched.get("frame_hex") if isinstance(matched, dict) else matched
+        hexs = str(hexs or "")
+        # 只认「能解析出的 1376.2 帧」——用户口径：确认/否认都算，解析不出不算
+        if hexs.startswith("68"):
+            _bench_ok(ctx, "CCO 有回复，通信成功", "回帧 %s" % hexs[:40])
+            return True, hexs
+        _bench_bad(ctx, "回了帧但不是 1376.2", hexs[:40])
+        return False, ""
+    if got:
+        _bench_ok(ctx, "CCO 有回复，通信成功", "收到 %d 帧，首帧 %s" % (len(got), got[0][:40]))
+        return True, got[0]
+    # 只有「帧发出去了但没收到任何回帧」才算 CCO 不响应——
+    # 不能因为 result=pass 就判通，那只是 send_only，证明不了对端活着。
+    reason = str(step.get("reason") or "窗内没有收到任何 1376.2 帧")
+    _bench_bad(ctx, "CCO 无响应", reason[:300])
+    # 给可操作提示：CCO 忙/正在上报时窗口内可能等不到，重试一次通常就过
+    if "超时" in reason or "未收到" in reason:
+        out(ctx, "     提示：CCO 可能正在处理其它上报；再跑一次 wb bench up 通常即可")
+    return False, ""
+
+
+def _bench_wake_cco(ctx, args):
+    """阶段 2b：CCO 不理人时，发 01H-F1 复位，再等它主动上报。
+
+    复位成功判据：等到 03H-F10 或 14H-F2 任一帧。
+    """
+    _bench_ok(ctx, "给 CCO 发复位（01H-F1）", "初始化/硬件初始化帧")
+    body = {"mapping_id": args.simcon_mapping,
+            "client_request_id": "bench-reset-%d" % int(time.time() * 1000),
+            "send": {"afn": BENCH_CCO_RESET_AFN, "fn": BENCH_CCO_RESET_FN, "params": {}},
+            "expect_timeout": args.probe_timeout}
+    j = simcon_req("POST", SIMCON_V1 + "/step", body, timeout=(args.probe_timeout or 5) + 60)
+    if j.get("http_error"):
+        _bench_bad(ctx, "复位帧下发失败", "HTTP %s" % j.get("http_error"))
+        return False
+    res = _simcon_step_result(ctx, j)
+    step = res.get("_step") or {}
+    if step.get("received_hex"):
+        _bench_ok(ctx, "复位后 CCO 已应答", str(step["received_hex"][0])[:40])
+        return True
+
+    # 等主动上报：03H-F10（运行模式）或 14H-F2（时钟请求）
+    out(ctx, "  … 等 CCO 主动上报（03H-F10 或 14H-F2），最多 %ss" % int(args.wake_timeout))
+    for afn, fn in BENCH_WAKE_UP_FRAMES:
+        body = {"mapping_id": args.simcon_mapping,
+                "client_request_id": "bench-wake-%s%s-%d" % (afn, fn, int(time.time() * 1000)),
+                "recv_only": True,
+                "expect": {"afn": afn, "fn": fn},
+                "expect_timeout": args.wake_timeout}
+        w = simcon_req("POST", SIMCON_V1 + "/step", body, timeout=(args.wake_timeout or 30) + 30)
+        wres = _simcon_step_result(ctx, w)
+        wstep = wres.get("_step") or {}
+        if wstep.get("received_hex") or wres.get("result") == "pass":
+            _bench_ok(ctx, "CCO 已主动上报，判定成功", "%sH-%s" % (afn, fn))
+            return True
+    _bench_bad(ctx, "复位后 CCO 仍无上报", "03H-F10 与 14H-F2 都没等到")
+    return False
+
+
+def _bench_read_meter(ctx, args):
+    """阶段 3b：直接向模拟电表要一次「正向有功总电能」，确认读表通路真的通。
+
+    这一项是 2026-12-04 补的：台架自检全绿、组网也过，最后读表却挂
+    （DI 回显 false / 等不到 02H-F1），说明「台架就绪」不能只看口开没开。
+    用离线喂帧的方式直接问电表（不经 CCO/STA），最快确认表侧本身是否活着。
+    """
+    req_hex = "68123456789012681104333334336816"   # 645 读 (当前)正向有功总电能
+    try:
+        j = post(SIMETER_DIRECT + "/handle_hex", {"hex": req_hex, "port": args.simeter_mapping},
+                 timeout=20)
+        if j.get("http_error"):
+            j = post(SIMETER_DIRECT + "/hex", {"hex": req_hex, "mapping_id": args.simeter_mapping},
+                     timeout=20)
+    except Exception as exc:  # noqa: BLE001
+        _bench_bad(ctx, "读表探测失败", str(exc)[:160])
+        return False
+    reply = str(j.get("reply_hex") or j.get("reply") or "")
+    if not reply:
+        for k in ("rx_hex", "response_hex", "hex"):
+            v = j.get(k)
+            if isinstance(v, str) and v.startswith("68"):
+                reply = v
+                break
+    # 645 应答帧：[0]68 [1-6]地址(6B) [7]68 [8]控制码 → 字符位 16:18
+    # 实测踩到：写成 12:16 会切到地址尾巴，永远判不过。
+    ctrl = reply[16:18].upper() if len(reply) >= 18 else ""
+    if reply and reply.startswith("68") and ctrl == "91":
+        _bench_ok(ctx, "能读到表（应答正常）", reply[:40])
+        return True
+    _bench_bad(ctx, "读表无正常应答", reply[:60] or json.dumps(mask(j), ensure_ascii=False)[:160])
+    return False
+
+def _bench_reset_sta_and_watch_meter(ctx, args):
+    """阶段 3：STA 复位，看模拟电表是否收到查地址帧（645 0x13）。"""
+    before = get(SIMETER_DIRECT + "/frames", timeout=15)
+    base_seq = 0
+    if not before.get("http_error"):
+        base_seq = int(before.get("last_seq") or 0)
+
+    _bench_ok(ctx, "复位 STA", "经 %s 会话发 reboot" % args.sta_mapping)
+    body = {"action": "ensure", "module": "sta", "mapping_id": args.sta_mapping,
+            "client_request_id": "bench-sta-%d" % int(time.time() * 1000)}
+    j = post("/api/ai/v2/module-actions", body, timeout=60)
+    sid = _find_session_id(j)
+    if not sid:
+        _bench_bad(ctx, "STA 会话建不起来", json.dumps(mask(j), ensure_ascii=False)[:200])
+        return False
+    send = {"action": "send", "session_id": sid, "text": "reboot",
+            "append_newline": True,
+            "client_request_id": "bench-reboot-%d" % int(time.time() * 1000)}
+    r = post("/api/ai/v2/module-actions", send, timeout=60)
+    if r.get("http_error"):
+        _bench_bad(ctx, "reboot 没发出去", "HTTP %s" % r.get("http_error"))
+        return False
+
+    out(ctx, "  … 等模拟电表收到查地址帧（645 0x13），最多 %ss" % int(args.meter_wait))
+    deadline = time.time() + float(args.meter_wait)
+    while time.time() < deadline:
+        time.sleep(2)
+        fr = get(SIMETER_DIRECT + "/frames?after_seq=%d&limit=200" % base_seq, timeout=15)
+        if fr.get("http_error"):
+            continue
+        for e in fr.get("entries") or []:
+            hexs = str(e.get("frame_hex") or "")
+            # 645 读通信地址：控制码 0x13/0x93，帧以 68 开头 16 结尾
+            if hexs.startswith("68") and ("13" in hexs[14:18] or "93" in hexs[14:18]):
+                _bench_ok(ctx, "模拟电表收到查地址帧，STA↔表通路正常", hexs[:48])
+                return True
+    _bench_bad(ctx, "模拟电表没收到查地址帧", "STA 复位的 %ss 内无 645 0x13/0x93" % int(args.meter_wait))
+    return False
+
+
+def cmd_bench(ctx, args):
+    """``wb bench up``：台架开工一条命令（四阶段，红了报阶段号）。"""
+    if args.baction != "up":
+        raise WbError("usage", "bench 目前只有 up（查台架并转入常驻）", 2)
+
+    t0 = time.time()
+    results = {}
+
+    _bench_stage(ctx, 1, "环境整备（模拟电表 / 模拟集中器）")
+    results["meter"] = _bench_simeter_up(ctx, args)
+    results["simcon"] = _bench_simcon_up(ctx, args)
+
+    _bench_stage(ctx, 2, "验证 CCO ↔ 模拟集中器")
+    if not results["simcon"]:
+        _bench_bad(ctx, "跳过", "模拟集中器没起来，无从验证")
+        results["cco"] = None
+    else:
+        ok, _ = _bench_probe_cco(ctx, args)
+        if not ok:
+            # 偶发：CCO 正在处理其它上报时，首个窗口可能等不到应答。
+            # 实测（2026-12-04）三连跑里前两轮就这样红了一次。先重试一次再判死。
+            out(ctx, "  … CCO 没回，隔 2 秒再探一次（偶发忙时首探不中）")
+            time.sleep(2)
+            ok, _ = _bench_probe_cco(ctx, args)
+        if not ok:
+            ok = _bench_wake_cco(ctx, args)
+        results["cco"] = ok
+
+    _bench_stage(ctx, 3, "验证 STA ↔ 模拟电表")
+    results["sta"] = _bench_reset_sta_and_watch_meter(ctx, args)
+    # 只看到「表收到查地址帧」还不够：实测（2026-12-04）三连跑里，台架全绿之后
+    # case_run 仍在最后一步读表挂掉（DI 回显 false / 等不到 02H-F1 应答）。
+    # 台架「就绪」必须包含「真能读到表」，否则绿的结论是骗人的。
+    if results.get("sta"):
+        results["meter_read"] = _bench_read_meter(ctx, args)
+    else:
+        results["meter_read"] = None
+
+    _bench_stage(ctx, 4, "转入常驻（只保持模拟电表与集中器）")
+    # 等租约释放：阶段 2/3 发的 step 是同步的，但租约登记有微小滞后。
+    # 不等的话紧接着跑 case_run 会撞「已有模拟集中器任务在运行」——
+    # 实测（2026-12-04）：bench up 刚绿，case_run 立刻报 blocked。
+    try:
+        for _ in range(30):
+            lease = _simcon_lease()
+            if not lease.get("held"):
+                break
+            time.sleep(0.2)
+    except Exception:  # noqa: BLE001 - 租约查不到不影响结论
+        pass
+    ka = get("/api/bench-keepalive", timeout=15)
+    if ka.get("http_error"):
+        _bench_bad(ctx, "常驻状态读不到", "HTTP %s" % ka.get("http_error"))
+        results["keepalive"] = False
+    else:
+        ports = {p.get("port"): p.get("opened") for p in ka.get("ports") or []}
+        if ports.get("simeter") and ports.get("simcon"):
+            _bench_ok(ctx, "两个口已常驻，被关会自动补开",
+                      "补开轮次=%s" % ka.get("reopened_rounds"))
+            results["keepalive"] = True
+        else:
+            _bench_bad(ctx, "常驻口不齐", json.dumps(ports, ensure_ascii=False))
+            results["keepalive"] = False
+
+    # ---- 结论 ----
+    elapsed = time.time() - t0
+    out(ctx, "")
+    failed = [k for k, v in results.items() if v is False]
+    if not failed:
+        out(ctx, "═══ 台架就绪（%.1fs）═══ 可以跑用例：case_run do 组网抄表" % elapsed)
+        ctx["exit"] = 0
+    else:
+        name = {"meter": "模拟电表", "simcon": "模拟集中器", "cco": "CCO 通信",
+                "sta": "STA 与表", "meter_read": "读表", "keepalive": "常驻"}[failed[0]]
+        out(ctx, "═══ 台架不通（%.1fs）：%s ═══" % (elapsed, " / ".join(
+            {"meter": "模拟电表", "simcon": "模拟集中器", "cco": "CCO 通信",
+             "sta": "STA 与表", "meter_read": "读表", "keepalive": "常驻"}[k] for k in failed)))
+        ctx["exit"] = 1
+    if ctx.get("json"):
+        print(json.dumps(mask({"exit": ctx["exit"], "results": results,
+                               "lines": ctx["lines"]}), ensure_ascii=False))
+        return
+
+
 def cmd_simeter_status(ctx, args):
     j = get(SIMETER_DIRECT + "/status", timeout=15)
     if ctx.get("json"):
@@ -2255,6 +2598,17 @@ def build_parser():
     s = sub.add_parser("status", help="8766 + 8790 + 串口桥一屏")
     s.set_defaults(cmd_fn=cmd_status)
 
+    s = sub.add_parser("bench", help="台架开工一条命令：四阶段体检 + 转常驻")
+    bsub = s.add_subparsers(dest="baction", required=True)
+    bu = bsub.add_parser("up", help="环境整备 → 验 CCO → 验 STA/表 → 转常驻，红了报阶段号")
+    bu.add_argument("--simcon-mapping", default="simcon", help="模拟集中器 mapping_id（默认 simcon）")
+    bu.add_argument("--simeter-mapping", default="simeter", help="模拟电表 mapping_id（默认 simeter）")
+    bu.add_argument("--sta-mapping", default="sta-main", help="STA 控制台口（默认 sta-main）")
+    bu.add_argument("--probe-timeout", type=float, default=8.0, help="单次探测等应答秒数（默认 8）")
+    bu.add_argument("--wake-timeout", type=float, default=20.0, help="复位后等主动上报秒数（默认 20）")
+    bu.add_argument("--meter-wait", type=float, default=40.0, help="STA 复位后等查地址帧秒数（默认 40）")
+    bu.set_defaults(cmd_fn=cmd_bench)
+
     s = sub.add_parser("preflight", help="开串口前过线判定（只验目标口）")
     s.add_argument("mapping_id")
     s.add_argument("--no-open", action="store_true", help="跳过打开检查")
@@ -2432,6 +2786,12 @@ def build_parser():
     ls.add_argument("--offset", type=int, default=None)
     ls.add_argument("--after-id", dest="after_id", help="游标翻页（上一页最后一条 frame_id）")
     ls.add_argument("--limit", type=int, default=50)
+    ls.add_argument(
+        "--fields",
+        help="字段投影（逗号分隔）：raw_hex,ack_peer,sta_tei,ori_tei,msg_seq,app_id,frm_type,"
+             "meter_addrs,flow_dir,nid,sequence,byte_length,parse_error,assess_detail。"
+             "判据列一次取齐，免逐帧拉详情或直接开库",
+    )
     ls.set_defaults(cmd_fn=cmd_listener_frames)
 
     ls = lsub.add_parser("trace", help="断跳追踪：一轮业务 S1 发出→S2 ACK/响应→S3 接收，断在哪一跳")

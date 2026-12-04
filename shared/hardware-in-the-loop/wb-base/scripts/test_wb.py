@@ -36,7 +36,10 @@ JOB_POLLS = {}     # job_id -> GET 次数（模拟异步）
 FLASH_JOBS = {}    # client_request_id -> {job_id, session_id}（模拟服务端幂等注册表）
 
 # ---- simcon mock 状态 ----
-SIMCON_LEASE_HELD = False       # True=口被占（verify 提交被拒）
+SIMCON_LEASE_HELD = False
+BENCH_SIMCON_BROKEN = False       # True=口被占（verify 提交被拒）
+BENCH_SIMETER_OPEN = False        # True=表口开着（仅 bench 测试置真）
+BENCH_METER_DEAD = False          # True=表不应答（bench up 阶段 3b 该报红）
 SIMCON_VERIFY_POLLS = {}        # job_id -> GET 次数（模拟异步）
 VR_BODIES = []                  # 记录 verification-runs 提交体（验证 task 包裹 + mapping_id）
 
@@ -188,10 +191,34 @@ class MockWorkbench(BaseHTTPRequestHandler):
                                             "meter_table": {"ok": ["1", "2"], "denied": ["3"], "missing": ["4", "5"]}}]}}})
         # ---- simeter ----
         if self.path.startswith("/api/simeter/status"):
+            # 默认保持原始语义（serial=None：表口未开），只在 bench 测试里开真值——
+            # 实测（2026-12-04）：把 serial 常态改成有值，会让 flash 测试的
+            # session_log 变 null（flash_unverified）。谁的场景谁开，别动共用默认。
+            ser = None
+            if BENCH_SIMETER_OPEN:
+                ser = {"port": "/run/hplc/serial/simeter", "baudrate": 9600,
+                       "parity": "N", "open": True, "last_error": ""}
             return self._json(200, {"brain": {"addr": "123456789012", "version": "2007",
                                               "baudrate": 2400, "parity": "E",
                                               "rx_count": 5, "tx_count": 3},
-                                    "serial": None, "session": None})
+                                    "serial": ser, "session": None})
+        if self.path.startswith("/api/simcon/status"):
+            if BENCH_SIMCON_BROKEN:
+                return self._json(200, {"open": False, "port": None,
+                                        "port_identity": None, "mapping_error": "未找到串口映射",
+                                        "handle": {"state": "closed", "detail": "串口未打开"}})
+            return self._json(200, {"open": True, "port": "/run/hplc/serial/simcon",
+                                    "port_identity": {"mapping_id": "simcon"},
+                                    "mapping_error": "",
+                                    "handle": {"state": "ok", "detail": "句柄指向当前设备"}})
+        if self.path.startswith("/api/bench-keepalive"):
+            return self._json(200, {"enabled": True,
+                                    "ports": [{"port": "simeter", "opened": True},
+                                              {"port": "simcon", "opened": not BENCH_SIMCON_BROKEN}],
+                                    "user_closed": [], "reopened_rounds": 0})
+        if self.path.startswith("/api/simeter/frames"):
+            return self._json(200, {"last_seq": 7, "entries": [
+                {"seq": 6, "dir": "rx", "frame_hex": "681234567890126813009916"}]})
         if self.path.startswith("/api/simeter/data") and self.command == "GET":
             return self._json(200, {"addr": "123456789012",
                                     "registers": dict(MockWorkbench._simeter_data)})
@@ -299,6 +326,16 @@ class MockWorkbench(BaseHTTPRequestHandler):
             if afn == "10" and fn == 230 and not params:
                 return self._json(422, {"detail": "构帧失败:缺少参数 nid"})
             return self._json(200, {"hex": "68 0F 00 43", "length": 15})
+        if self.path.startswith("/api/simeter/open"):
+            return self._json(200, {"open": True, "port": "/run/hplc/serial/simeter"})
+        if self.path.startswith("/api/simcon/open"):
+            mid = body.get("mapping_id")
+            if BENCH_SIMCON_BROKEN or mid not in ("simcon", None):
+                return self._json(422, {"detail": "串口打开失败：未找到串口映射：%s" % mid})
+            return self._json(200, {"open": True, "port": "/run/hplc/serial/simcon",
+                                    "mapping_id": "simcon"})
+        if self.path.startswith("/api/simcon/close"):
+            return self._json(200, {"open": False})
         if self.path.startswith("/api/ai/v1/simcon/step"):
             if body.get("recv_only"):
                 et = body.get("expect") or {}
@@ -310,6 +347,13 @@ class MockWorkbench(BaseHTTPRequestHandler):
             send = body.get("send") or {}
             if send.get("afn") == "10" and send.get("fn") == 230 and not send.get("params"):
                 return self._json(422, {"detail": "steps[0].send.afn 格式非法或缺少参数 nid"})
+            # bench up 阶段 2：10H-F2 探测，CCO 回一帧 1376.2 即算通（实机确认过）
+            if send.get("afn") == "10" and str(send.get("fn")).upper().lstrip("F") == "2" \
+                    or (send.get("afn") == "10" and send.get("fn") == "F2"):
+                return self._json(200, {"result": {"run_id": "run-bench", "step": {
+                    "name": "bench-probe", "result": "pass", "reason": "匹配成功",
+                    "matched": "68120083000040000009100200030000de16",
+                    "pairing": None, "deny": None}}})
             if send.get("fn") == 2:  # 14-F2 语义：应答匹配（实机形状：result 包 result 层，matched=hex）
                 return self._json(200, {"result": {"run_id": "run-x", "step": {
                     "name": "单步", "result": "pass", "reason": "匹配成功",
@@ -327,6 +371,9 @@ class MockWorkbench(BaseHTTPRequestHandler):
             return self._json(202, {"job_state": "running", "job_id": "sim-vr-run"})
         if self.path.startswith("/api/simeter/handle_hex"):
             h = body.get("hex", "")
+            if BENCH_METER_DEAD:
+                return self._json(200, {"reply_hex": None, "reply_wire_hex": None,
+                                        "note": {"rx_hex": h, "func": "静默（模拟读表不通）"}})
             addr = h[2:14]
             if addr != "123456789012":
                 return self._json(200, {"reply_hex": None, "reply_wire_hex": None, "note": {
@@ -405,8 +452,50 @@ class TestWb(unittest.TestCase):
         FLASH_BODIES.clear()
         VR_BODIES.clear()
         SIMCON_VERIFY_POLLS.clear()
-        global SIMCON_LEASE_HELD
+        global SIMCON_LEASE_HELD, BENCH_SIMETER_OPEN, BENCH_SIMCON_BROKEN, BENCH_METER_DEAD
         SIMCON_LEASE_HELD = False
+        BENCH_SIMETER_OPEN = False
+        BENCH_SIMCON_BROKEN = False
+        BENCH_METER_DEAD = False
+
+    def _isolate_shared_session(self):
+        """bench 会经 module-actions 往共享会话写 reboot 行（mock 固定返回 ms-test123）。
+
+        这串行会把 flash 测试要读的横幅挤掉 → flash_unverified。
+        实测（2026-12-04）就是这么把两条 flash 测试打挂的：进 flash 前
+        SESSION_LOGS keys=['ms-test123'] 已被 bench 写脏。
+        这里跑完原样还原，谁弄脏谁清理。
+        """
+        saved = {k: {"lines": list(v.get("lines") or []), "last_seq": v.get("last_seq")}
+                 for k, v in SESSION_LOGS.items()}
+
+        def _restore():
+            SESSION_LOGS.clear()
+            SESSION_LOGS.update(saved)
+        self.addCleanup(_restore)
+
+    def _touch_session_log(self):
+        """把横幅会话日志的 mtime 刷成现在。
+
+        flash 判定按「该测试开始时刻 - 5 秒」筛会话日志（wb 侧判据），
+        而 cls.log 是 setUpClass 时一次性写好的。任何在前面多花几秒的测试
+        都会把它推出窗口 → session_log=null → flash_unverified。
+        实测（2026-12-04）：加三条 bench 测试（合计约 8s）后，两条 flash 测试
+        就以此方式挂掉；这里的做法是让本测试自己保证前置成立，不依赖别处耗时。
+        """
+        os.utime(self.log, None)
+
+    def _bench_root(self):
+        """bench 专用临时根：绝不用 cls.tmp。
+
+        cls.tmp 里放着 flash 测试依赖的横幅会话日志（cls.log）。bench up 会往
+        ``data/logs/模块/sta/`` 写新日志，而 flash 按 mtime 取「最新 [sta-main-
+        *.log」，就会读到 bench 那份（没有横幅）→ verdict 变 flash_unverified。
+        实测（2026-12-04）就是这个把两条 flash 测试打挂的。
+        """
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        return d
 
     def run_wb(self, *args, root=None, env_extra=None):
         env = dict(os.environ, WORKBENCH_BASE="http://127.0.0.1:%d" % self.port)
@@ -438,6 +527,69 @@ class TestWb(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("in_use=true 不阻塞", p.stdout)
 
+    def test_bench_up_all_green(self):
+        self._isolate_shared_session()
+        """四阶段全绿：一条命令给结论，退出码 0。"""
+        # root 必须指向临时目录：bench 会写模块会话日志，落到真实工作台目录会
+        # 抢走「最新 [sta-main-*.log」，把后面的 flash 测试打成 flash_unverified。
+        global BENCH_SIMETER_OPEN
+        BENCH_SIMETER_OPEN = True
+        self.addCleanup(lambda: setattr(__import__(__name__), "BENCH_SIMETER_OPEN", False))
+        try:
+            p = self.run_wb("bench", "up", root=self._bench_root())
+        finally:
+            BENCH_SIMETER_OPEN = False
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for stage in ("【1】", "【2】", "【3】", "【4】"):
+            self.assertIn(stage, p.stdout)
+        self.assertIn("台架就绪", p.stdout)
+        self.assertIn("case_run do 组网抄表", p.stdout)
+
+
+    def test_bench_up_reports_failed_stage(self):
+        self._isolate_shared_session()
+        """模拟集中器起不来 → 报红、报对阶段（第 1 阶段）、退出码 1。"""
+        global BENCH_SIMCON_BROKEN
+        BENCH_SIMCON_BROKEN = True
+        try:
+            p = self.run_wb("bench", "up", root=self._bench_root())
+        finally:
+            BENCH_SIMCON_BROKEN = False
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("台架不通", p.stdout)
+        self.assertIn("模拟集中器", p.stdout)
+
+    def test_bench_up_flags_meter_unreadable(self):
+        """台架全绿但读不到表 → 必须报红，不能给假绿。
+
+        2026-12-04 实测：bench up 全绿之后 case_run 仍在最后读表挂掉
+        （DI 回显 false）。台架"就绪"必须包含"真能读到表"。
+        """
+        self._isolate_shared_session()
+        global BENCH_SIMETER_OPEN, BENCH_METER_DEAD
+        BENCH_SIMETER_OPEN = True
+        BENCH_METER_DEAD = True
+        try:
+            p = self.run_wb("bench", "up", root=self._bench_root())
+        finally:
+            BENCH_SIMETER_OPEN = False
+            BENCH_METER_DEAD = False
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("台架不通", p.stdout)
+        self.assertIn("读表", p.stdout)
+
+    def test_bench_up_rejects_wrong_mapping(self):
+        self._isolate_shared_session()
+        """--simcon-mapping 与已开的口不一致要拦下，不能拿「有口开着」当通过。
+
+        2026-12-04 实测踩到：传不存在的 mapping 仍判"就绪"，因为默认口正开着、
+        代码提前返回，参数从没生效。
+        """
+        p = self.run_wb("bench", "up", "--simcon-mapping", "nosuch-port",
+                        root=self._bench_root())
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("开着的不是你要的口", p.stdout)
+
     def test_session_ensure(self):
         p = self.run_wb("session", "ensure", "sta", "--mapping", "sta-main")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -449,6 +601,7 @@ class TestWb(unittest.TestCase):
         self.assertIn("409", p.stdout)
 
     def test_flash_run_success_e2e(self):
+        self._touch_session_log()
         p = self.run_wb("flash", "run", "--bin", self.bin, "--module", "sta",
                         "--mapping", "sta-main", "--timeout", "60", root=self.tmp,
                         env_extra={"WORKBENCH_AI_ADMIN_KEY": "test-key"})
@@ -467,6 +620,7 @@ class TestWb(unittest.TestCase):
         self.assertEqual(j["session_stop"], "ok")
 
     def test_flash_run_latest(self):
+        self._touch_session_log()
         p = self.run_wb("flash", "run", "--latest", self.tmp, "--module", "sta",
                         "--mapping", "sta-main", "--timeout", "60", root=self.tmp)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

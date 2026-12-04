@@ -18,8 +18,15 @@ metadata:
 用户说的话是「测一下组网抄表」「看看还能不能抄表」。**先用这一条**：
 
 ```bash
+# 先确认台架（约 3 秒；红了会报是哪个阶段红的）
+python3 <SKILLS>/shared/hardware-in-the-loop/wb-base/scripts/wb.py bench up
+
+# 台架绿了直接跑场景（不用挑用例 id、不用拼参数）
 python3 tools/scripts/case_run.py do 组网抄表
 ```
+
+**台架那条命令已经把四件事做完了**：模拟电表/集中器起来（9600）→ 验 CCO 通信 →
+验 STA 与表 → 转常驻。红在哪一步就照它那句提示处理，不要自己另起排查路线。
 
 | 用户这么说 | 敲 | 实际跑什么 |
 |---|---|---|
