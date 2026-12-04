@@ -2,6 +2,7 @@
 
 DSH 右侧栏的「需求」tab（和文件 / 变更 / 任务并排，靠 Better Sidebar 的 `ctx.betterSidebar`）。列出项目的需求，点一条就把目标 Bot 的工作目录切到该需求目录，DS Bot 随即 `followFolder`，下一条消息就在这个需求里开新 part——一个需求一次会话，上下文不串。
 
+- 行尾两项用量：该需求目录累计 token；目标 Bot 的上下文占用 `ctx NN%`（与对话页同一口径，80% 起标黄）。
 - 目标 Bot 三档：需求自己的绑定 `⚭` → 指定模式选的 Bot → 自动模式跟随当前会话。
 - 走 DS Bot 自己的同源通道 `POST api/bot`（`state` 读团队、`update-bot` 写工作目录），不碰 Bot 的 state 文件。
 - 使用说明与边界见 [docs/DETAIL.md](docs/DETAIL.md)。

@@ -64,6 +64,8 @@ window.__ModuleLoader__.load({
         tokensOut: '输出',
         tokensCache: '缓存读',
         tokensSessions: '个会话',
+        context: '上下文',
+        contextShort: 'ctx',
         noProject: '还没有确定项目目录',
         empty: '这个项目还没有需求',
         emptyHint: '下面输入标题就能建一条',
@@ -119,6 +121,8 @@ window.__ModuleLoader__.load({
         tokensOut: 'output',
         tokensCache: 'cache read',
         tokensSessions: 'sessions',
+        context: 'Context',
+        contextShort: 'ctx',
         noProject: 'No project directory yet',
         empty: 'No requirements in this project yet',
         emptyHint: 'Type a title below to create one',
@@ -486,11 +490,25 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Token totals per working folder, folded from the live Session list's
-     * `tokenUsage` projection (provider-reported, whole log). One requirement
-     * is one folder, so a folder's total is that requirement's spend.
+     * Context occupancy of one Session, the way the conversation surface shows
+     * it: the next prompt's size over the model's window, capped at 100%.
+     * `null` until a provider has reported both a size and a capacity.
      */
-    function useFolderUsage() {
+    const occupancyOf = (pressure) => {
+      if (!pressure) return null
+      const used = pressure.projectedTokens ?? pressure.pressureTokens
+      const window = pressure.contextWindow
+      if (typeof used !== 'number' || typeof window !== 'number' || window <= 0) return null
+      return { used, window, percent: Math.min(100, Math.round((used / window) * 100)) }
+    }
+
+    /**
+     * Tokens per working folder plus context occupancy per Session, folded from
+     * the live Session list's `tokenUsage` and `contextPressure` projections.
+     * One requirement is one folder, so a folder's total is that requirement's
+     * spend, and a Bot's Session is what the panel reports occupancy for.
+     */
+    function useSessionUsage() {
       const service = optional('sessions')
       const store = service && service.list ? service.list : null
       const read = () => {
@@ -509,15 +527,20 @@ window.__ModuleLoader__.load({
 
       return React.useMemo(() => {
         const rows = []
-        if (!list || !Array.isArray(list.ids)) return rows
+        const pressure = new Map()
+        if (!list || !Array.isArray(list.ids)) return { rows, pressure }
         for (const id of list.ids) {
           const summary = list.byId ? list.byId[id] : undefined
+          const values = list.projectionsBySession && list.projectionsBySession[id]
+            ? list.projectionsBySession[id].values
+            : undefined
+
+          const occupancy = occupancyOf(values?.contextPressure ?? summary?.projectionValues?.contextPressure)
+          if (occupancy) pressure.set(id, occupancy)
+
           const cwd = summary && typeof summary.cwd === 'string' ? summary.cwd : ''
           if (!cwd) continue
-          const usage =
-            (list.projectionsBySession && list.projectionsBySession[id]
-              ? list.projectionsBySession[id].values?.tokenUsage
-              : undefined) ?? summary?.projectionValues?.tokenUsage
+          const usage = values?.tokenUsage ?? summary?.projectionValues?.tokenUsage
           if (!usage) continue
           const cacheRead = usage.cacheReadTokens ?? 0
           const input = (usage.uncachedInputTokens ?? 0) + cacheRead + (usage.cacheWriteTokens ?? 0)
@@ -525,7 +548,7 @@ window.__ModuleLoader__.load({
           if (input + output === 0) continue
           rows.push({ cwd, input, output, cacheRead, total: input + output, at: Number(summary?.updatedAt ?? 0) })
         }
-        return rows
+        return { rows, pressure }
       }, [list])
     }
 
@@ -586,7 +609,8 @@ window.__ModuleLoader__.load({
 
       const targets = React.useMemo(() => targetsOf(team), [team])
       const current = React.useMemo(() => targetOfSession(targets, sessionId), [targets, sessionId])
-      const folderUsage = useFolderUsage()
+      const sessionUsage = useSessionUsage()
+      const folderUsage = sessionUsage.rows
 
       // Fixed mode needs a Bot to aim at: adopt the first one the first time the
       // panel sees the team, so a switch to Fixed mode is never a dead end.
@@ -653,6 +677,18 @@ window.__ModuleLoader__.load({
       /** One requirement = one directory: a directory requirement opens on
        *  itself unless the user pointed it somewhere else. */
       const defaultWorkdirOf = (req) => req.defaultWorkdir || (req.kind === 'dir' ? req.path : listProject || project)
+
+      /** Context occupancy of a Bot's Session; groups and unknown Sessions get none. */
+      const occupancyFor = (target) => {
+        if (!target || target.kind !== 'bot') return null
+        const ids = [target.sessionId, ...(Array.isArray(target.parts) ? target.parts.slice().reverse() : [])]
+        for (const id of ids) {
+          if (!id) continue
+          const hit = sessionUsage.pressure.get(id)
+          if (hit) return hit
+        }
+        return null
+      }
 
       /** Provider tokens spent in one requirement's folder, or null when none. */
       const tokenUseOf = (req) => {
@@ -723,7 +759,8 @@ window.__ModuleLoader__.load({
         setBusy(req.path)
         setMessage(null)
         try {
-          await botApi('update-bot', { id: target.id, workDir: workdir })
+          // 群聊目标写 update-room，私聊目标写 update-bot；两者都让 DS Bot 跟着换目录
+          await botApi(target.kind === 'room' ? 'update-room' : 'update-bot', { id: target.id, workDir: workdir })
           await loadTeam()
           setMessage({ kind: 'ok', text: `${dict.moved} ${target.name} ${dict.movedTo} ${basename(workdir)}` })
         } catch (error) {
@@ -821,6 +858,22 @@ window.__ModuleLoader__.load({
           )
         }
         if (landed) meta.push(el('span', { key: 'here', className: 'rsx-ok' }, '✓'))
+        // Only a Bot has a Conversation whose context fills up; groups and the
+        // automatic mode's unresolved target simply carry no reading.
+        const occupancy = occupancyFor(target)
+        if (occupancy) {
+          meta.push(
+            el(
+              'span',
+              {
+                key: 'ctx',
+                className: occupancy.percent >= 80 ? 'rsx-chip rsx-warn' : 'rsx-chip',
+                title: `${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}（${occupancy.percent}%）`,
+              },
+              `${dict.contextShort} ${occupancy.percent}%`,
+            ),
+          )
+        }
         const tokenUse = tokenUseOf(req)
         if (tokenUse) {
           meta.push(

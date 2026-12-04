@@ -1,6 +1,6 @@
 {
   "name": "dsh-req-switcher",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "description": "Requirement sidebar tab: list a project’s requirements and move a Bot’s working folder to the requirement on click, so one requirement is one Session.",
