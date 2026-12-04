@@ -81,6 +81,12 @@ window.__ModuleLoader__.load({
         moved: '已把工作目录切到',
         movedTo: '的工作目录 →',
         already: '已经在该需求目录，未做改动',
+        confirmTitle: '切换工作目录？',
+        confirmGo: '确认切换',
+        confirmTo: '目标',
+        confirmPath: '新工作目录',
+        confirmReq: '需求',
+        confirmHint: '切换后，该 Bot 的下一条消息会在该需求下开新会话。',
         noTarget: '先选一个目标 Bot（或用指定模式），再点需求',
         failed: '失败：',
         created: '已新建',
@@ -138,6 +144,12 @@ window.__ModuleLoader__.load({
         moved: 'Working folder moved to',
         movedTo: '→',
         already: 'Already in that folder — nothing changed',
+        confirmTitle: 'Move the working folder?',
+        confirmGo: 'Move it',
+        confirmTo: 'Target',
+        confirmPath: 'New working folder',
+        confirmReq: 'Requirement',
+        confirmHint: 'After the move, that Bot’s next message starts a Session in this requirement.',
         noTarget: 'Pick a target Bot (or use Fixed mode) first',
         failed: 'Failed: ',
         created: 'Created',
@@ -259,6 +271,7 @@ window.__ModuleLoader__.load({
 
     const CSS = `
 .rsx-panel {
+  position: relative;
   display: flex; flex-direction: column; height: 100%; min-height: 0;
   color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.45;
 }
@@ -398,6 +411,26 @@ window.__ModuleLoader__.load({
   display: flex; gap: 6px; padding: 8px 10px;
   border-top: 1px solid var(--dsw-alias-border-l1);
 }
+.rsx-confirm {
+  position: absolute; inset: 0; z-index: 3;
+  display: flex; align-items: center; justify-content: center; padding: 14px;
+  background: color-mix(in srgb, var(--dsw-alias-bg-base) 55%, transparent);
+  backdrop-filter: blur(1px);
+}
+.rsx-confirm-card {
+  width: 100%; max-width: 300px;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px; border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l2);
+  box-shadow: 0 12px 32px rgba(0,0,0,.22);
+}
+.rsx-confirm-title { font-weight: 600; font-size: 12px; }
+.rsx-confirm-body { display: flex; flex-direction: column; gap: 3px; }
+.rsx-confirm-body .rsx-key { flex: none; }
+.rsx-confirm-body .rsx-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rsx-confirm-hint { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.rsx-confirm-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
 `
 
     const el = (tag, props, ...children) => h(tag, props, ...children)
@@ -589,6 +622,7 @@ window.__ModuleLoader__.load({
       const [message, setMessage] = React.useState(null)
       const [draft, setDraft] = React.useState('')
       const [picker, setPicker] = React.useState(null)
+      const [pending, setPending] = React.useState(null)
 
       React.useEffect(() => {
         const locale = optional('locale')
@@ -777,6 +811,30 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * A row click only moves a folder the Bot is not already in, and that
+       * move is destructive enough to ask first: a misclick would open the
+       * next Session in the wrong requirement. Asking also happens when the
+       * requirement's stored folder was changed by hand.
+       */
+      const requestOpen = (req) => {
+        if (busy) return
+        const target = targetFor(req)
+        const workdir = workdirOf(req)
+        if (target && workdir && target.workDir !== workdir) {
+          setPending({ req, target, workdir })
+          setMessage(null)
+          return
+        }
+        void open(req)
+      }
+
+      const confirmOpen = async () => {
+        const next = pending
+        setPending(null)
+        if (next) await open(next.req)
+      }
+
       const bind = (req, target) => {
         if (!target) {
           setMessage({ kind: 'error', text: dict.noTarget })
@@ -904,11 +962,11 @@ window.__ModuleLoader__.load({
             role: 'button',
             tabIndex: 0,
             title: `${req.path}\n${dict.workdir}: ${workdir}`,
-            onClick: () => void open(req),
+            onClick: () => requestOpen(req),
             onKeyDown: (event) => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault()
-                void open(req)
+                requestOpen(req)
               }
             },
           },
@@ -1067,6 +1125,69 @@ window.__ModuleLoader__.load({
           )
         : null
 
+      // A folder switch is asked for once: the row is easy to hit by mistake and
+      // the move decides where the Bot's next Session opens.
+      const confirmLayer = pending
+        ? el(
+            'div',
+            {
+              className: 'rsx-confirm',
+              role: 'dialog',
+              'aria-modal': 'true',
+              onClick: (event) => {
+                if (event.target === event.currentTarget) setPending(null)
+              },
+              onKeyDown: (event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setPending(null)
+                } else if (event.key === 'Enter') {
+                  event.preventDefault()
+                  void confirmOpen()
+                }
+              },
+            },
+            el(
+              'div',
+              { className: 'rsx-confirm-card' },
+              el('div', { className: 'rsx-confirm-title' }, dict.confirmTitle),
+              el(
+                'div',
+                { className: 'rsx-confirm-body' },
+                el(
+                  'div',
+                  { className: 'rsx-line' },
+                  el('span', { className: 'rsx-key' }, dict.confirmReq),
+                  el('span', { className: 'rsx-value' }, pending.req.title || pending.req.name),
+                ),
+                el(
+                  'div',
+                  { className: 'rsx-line' },
+                  el('span', { className: 'rsx-key' }, dict.confirmTo),
+                  el('span', { className: 'rsx-value' }, pending.target.name),
+                ),
+                el(
+                  'div',
+                  { className: 'rsx-line' },
+                  el('span', { className: 'rsx-key' }, dict.confirmPath),
+                  el('span', { className: 'rsx-value', title: pending.workdir }, pending.workdir),
+                ),
+              ),
+              el('div', { className: 'rsx-confirm-hint' }, dict.confirmHint),
+              el(
+                'div',
+                { className: 'rsx-confirm-foot' },
+                el('button', { type: 'button', className: 'rsx-btn', onClick: () => setPending(null) }, dict.cancel),
+                el(
+                  'button',
+                  { type: 'button', className: 'rsx-btn rsx-btn-primary', autoFocus: true, onClick: () => void confirmOpen() },
+                  dict.confirmGo,
+                ),
+              ),
+            ),
+          )
+        : null
+
       const fixedTarget = targets.find((target) => target.id === fixedBotId)
       const autoLabel = mode === 'auto'
         ? (current ? `${dict.autoFollow} · ${current.name}` : dict.autoUnknown)
@@ -1214,6 +1335,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         pickerLayer,
+        confirmLayer,
       )
     }
 
