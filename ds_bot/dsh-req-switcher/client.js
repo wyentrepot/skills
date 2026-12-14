@@ -1569,6 +1569,7 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       const summon = () => {
         const sidebar = optional('betterSidebar')
         const column = optional('sidebarRight')
+        const layout = optional('layout')
         const scope = latestSessionId ? { sessionId: latestSessionId, cwd: latestCwd } : undefined
         let opened = false
         try {
@@ -1598,6 +1599,14 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           if (opened && column?.isExpanded && column.isExpanded() === false) column.toggleExpanded()
         } catch {
           /* the column refused to expand; the tab still opened */
+        }
+        // DSH 0.3 publishes the column's geometry as `layout` rather than as
+        // part of the right-sidebar controller: opening it here is what brings
+        // the rail up on a shell whose `sidebarRight` face has no expander.
+        try {
+          layout?.openRightbar?.(false, false)
+        } catch {
+          /* a shell without the layout face keeps whatever opened above */
         }
         if (!opened) setExpanded(true)
       }
@@ -1672,22 +1681,27 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
     /* -------------------------------------------------------------- plugin -- */
 
     /**
-     * Register the tab as soon as the sidebar service exists. Cordis plugins can
-     * be activated before the host that provides a service they need, so the
-     * registration is retried on a short timer and disposed with the fiber.
+     * Register the tab with whatever Better Sidebar instance is in hand. A
+     * second call after a successful one is a no-op: the registry refuses a
+     * duplicate id and this half must never unregister the live tab.
      */
-    const installTab = () => {
-      const sidebar = optional('betterSidebar')
+    const registerTabOn = (sidebar) => {
       if (!sidebar?.registerTab) return null
-      return sidebar.registerTab({
-        id: ENTRY_ID,
-        title: () => pickDict().title,
-        description: () => pickDict().description,
-        icon: (size) => icon(size ?? 15),
-        order: 60,
-        single: true,
-        component: ReqPanel,
-      })
+      try {
+        return sidebar.registerTab({
+          id: ENTRY_ID,
+          title: () => pickDict().title,
+          description: () => pickDict().description,
+          icon: (size) => icon(size ?? 15),
+          order: 60,
+          single: true,
+          component: ReqPanel,
+        })
+      } catch (error) {
+        // A shell that refuses the descriptor leaves the docked panel as the
+        // only entry, which is still a working panel.
+        return null
+      }
     }
 
     /** Mount the docked panel into the frame-wide overlay list slot. */
@@ -1712,14 +1726,46 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         pluginCtx = ctx
         let disposeTab = null
         let disposeDock = null
+        let disposeInjected = null
         let timer = null
         let ticks = 0
+
+        /**
+         * The sidebar service is published by another plugin, and reading it
+         * from this plugin's own context only works when it is already there.
+         * DSH 0.3 makes that race visible: the activation order flipped, so a
+         * one-shot `ctx.get('betterSidebar')` finds nothing and the tab never
+         * registers (the dock still did, which is how the panel kept working
+         * while the tab vanished from the + list). `ctx.inject` is the
+         * documented consumer path: it re-runs when the service appears and
+         * disposes the registration when it goes away.
+         */
+        try {
+          disposeInjected = ctx.inject(['betterSidebar'], (scope) => {
+            let sidebar
+            try {
+              sidebar = scope?.get ? scope.get('betterSidebar') : scope?.betterSidebar
+            } catch {
+              sidebar = undefined
+            }
+            if (!sidebar?.registerTab || disposeTab) return undefined
+            const dispose = registerTabOn(sidebar)
+            if (!dispose) return undefined
+            disposeTab = dispose
+            return () => {
+              if (disposeTab === dispose) disposeTab = null
+            }
+          })
+        } catch {
+          // A shell without `ctx.inject` falls through to the timer below.
+          disposeInjected = null
+        }
 
         // Both entries mount the same panel: the sidebar tab where DSH draws its
         // right column, the docked panel everywhere else (the DS Bot page).
         const attempt = () => {
           if (!disposeTab) {
-            const dispose = installTab()
+            const dispose = registerTabOn(optional('betterSidebar'))
             if (dispose) disposeTab = dispose
           }
           if (!disposeDock) {
@@ -1734,7 +1780,7 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
             ticks += 1
             // The dock needs no third-party service, the tab needs Better
             // Sidebar: keep trying for a while, then settle for what mounted.
-            if (attempt() || ticks > 60) {
+            if (attempt() || (disposeTab && disposeDock) || ticks > 120) {
               clearInterval(timer)
               timer = null
             }
@@ -1744,6 +1790,12 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         ctx.effect(() => () => {
           if (timer !== null) clearInterval(timer)
           timer = null
+          try {
+            disposeInjected?.()
+          } catch {
+            /* the injector may already be gone */
+          }
+          disposeInjected = null
           for (const dispose of [disposeTab, disposeDock]) {
             try {
               dispose?.()
