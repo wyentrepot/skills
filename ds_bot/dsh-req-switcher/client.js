@@ -435,6 +435,15 @@ window.__ModuleLoader__.load({
 .rsx-confirm-body .rsx-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rsx-confirm-hint { font-size: 11px; color: var(--dsw-alias-label-secondary); }
 .rsx-confirm-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+
+/* DSH's Session panel (Environment, running work) floats in the Chat aside.
+   The DS Bot page draws no toggle for it, so it stays over the right edge for
+   good and covers this panel. While this tab actually has pixels on screen,
+   that panel steps aside; it comes back the moment the tab is left. The class
+   is set by the visibility effect below, never by the tab's mere mount. */
+html.rsx-quiet-session-panel [data-session-panel],
+html.rsx-quiet-session-panel [data-session-panel-probe] { display: none !important; }
+html.rsx-quiet-session-panel [data-conversation-content] { --dsh-chat-end-reserve: 0px !important; }
 `
 
     const el = (tag, props, ...children) => h(tag, props, ...children)
@@ -627,6 +636,28 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState('')
       const [picker, setPicker] = React.useState(null)
       const [pending, setPending] = React.useState(null)
+      const panelRoot = React.useRef(null)
+
+      /**
+       * Hold DSH's Session panel out of the way while this tab is on screen.
+       * A tab can stay mounted behind another one, so the class follows the
+       * panel's own width instead of the mount: hidden content measures 0.
+       */
+      React.useEffect(() => {
+        const node = panelRoot.current
+        if (!node || typeof document === 'undefined') return undefined
+        const root = document.documentElement
+        const apply = () => {
+          root.classList.toggle('rsx-quiet-session-panel', node.getBoundingClientRect().width > 0)
+        }
+        apply()
+        const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(apply)
+        observer?.observe(node)
+        return () => {
+          observer?.disconnect()
+          root.classList.remove('rsx-quiet-session-panel')
+        }
+      }, [])
 
       React.useEffect(() => {
         const locale = optional('locale')
@@ -1245,7 +1276,7 @@ window.__ModuleLoader__.load({
 
       return el(
         'div',
-        { className: 'rsx-panel' },
+        { className: 'rsx-panel', ref: panelRoot },
         el('style', null, CSS),
         el(
           'div',
