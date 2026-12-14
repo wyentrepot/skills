@@ -444,6 +444,21 @@ window.__ModuleLoader__.load({
 html.rsx-quiet-session-panel [data-session-panel],
 html.rsx-quiet-session-panel [data-session-panel-probe] { display: none !important; }
 html.rsx-quiet-session-panel [data-conversation-content] { --dsh-chat-end-reserve: 0px !important; }
+
+/* The docked panel is a fixed overlay on the window's right edge, so the page's
+   centered column never sees it: it keeps its own centre across the full width
+   and slides under the panel. Ask the Conversation for an end reserve the way
+   DSH's own Session panel does (--dsh-chat-end-reserve on [data-conversation-content]):
+   half the start gutter plus half this panel (340px), which lands the column in
+   the middle of the space the panel leaves free. min() against the body's own
+   maximum keeps DSH's rule intact: where the start gutter cannot give the room,
+   the reserve clamps and the inset drops to 0 instead of squeezing the column. */
+html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='embedded']) {
+  --dsh-chat-end-reserve: min(
+    calc((var(--dsh-conversation-viewport-width) - var(--dsh-chat-content-width, var(--dsh-chat-content-width-resolved))) / 2 + 170px),
+    var(--dsh-chat-end-reserve-max)
+  ) !important;
+}
 `
 
     const el = (tag, props, ...children) => h(tag, props, ...children)
@@ -1395,6 +1410,16 @@ html.rsx-quiet-session-panel [data-conversation-content] { --dsh-chat-end-reserv
 
       React.useEffect(() => {
         writeStored(DOCK_KEY, { expanded })
+      }, [expanded])
+
+      // Expanded means a 340px overlay is covering the right edge of the page:
+      // tell the Conversation to keep that room, so the transcript and the
+      // composer stay centred in what is left instead of running under it.
+      React.useEffect(() => {
+        if (!expanded) return undefined
+        const root = document.documentElement
+        root.classList.add('rsx-dock-open')
+        return () => root.classList.remove('rsx-dock-open')
       }, [expanded])
 
       const useSessions = typeof props?.useSessions === 'function' ? props.useSessions : null
