@@ -619,17 +619,62 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
     /* -------------------------------------------------------------- panel -- */
 
     /**
+     * The Session actually on screen. DSH marks the Session it is displaying
+     * through `retainedBy.mainView`; "most recently updated" is a different
+     * thing — the Bot you just left usually holds the fresher timestamp, so a
+     * panel that followed that one would keep showing the previous Bot's
+     * requirements after a switch. `latest` stays as the fallback for a shell
+     * that reports no retention at all.
+     */
+    function useOnScreenSession() {
+      const service = optional('sessions')
+      const store = service && service.list ? service.list : null
+      const read = () => {
+        try {
+          return store?.getSnapshot?.() ?? null
+        } catch {
+          return null
+        }
+      }
+      const [list, setList] = React.useState(read)
+      React.useEffect(() => {
+        if (!store?.subscribe) return undefined
+        setList(read())
+        return store.subscribe(() => setList(read()))
+      }, [store])
+
+      return React.useMemo(() => {
+        const ids = []
+        let latest = ''
+        let latestAt = -1
+        if (!list || !Array.isArray(list.ids)) return { ids, latest, list }
+        for (const id of list.ids) {
+          const summary = list.byId ? list.byId[id] : undefined
+          if (!summary || summary.removed || summary.origin === 'subagent') continue
+          if ((summary.retainedBy?.mainView ?? 0) > 0) ids.push(id)
+          const at = Number(summary.updatedAt ?? 0)
+          if (at > latestAt) {
+            latest = id
+            latestAt = at
+          }
+        }
+        return { ids, latest, list }
+      }, [list])
+    }
+
+    /**
      * The sidebar tab. Registered through `ctx.betterSidebar`, so it renders in
      * DSH's own right column next to Files / Changes / Tasks.
      */
     function ReqPanel(props) {
       const scope = props?.scope ?? {}
-      const sessionId = typeof scope.sessionId === 'string' && scope.sessionId
+      const scopeSessionId = typeof scope.sessionId === 'string' && scope.sessionId
         ? scope.sessionId
         : (typeof props?.sessionId === 'string' ? props.sessionId : '')
-      const cwdHint = typeof scope.cwd === 'string' && scope.cwd
+      const scopeCwd = typeof scope.cwd === 'string' && scope.cwd
         ? scope.cwd
         : (typeof props?.cwd === 'string' ? props.cwd : '')
+      const onScreen = useOnScreenSession()
 
       const [dict, setDict] = React.useState(() => pickDict())
       const [mode, setMode] = React.useState(() => (readStored(MODE_KEY, 'auto') === 'fixed' ? 'fixed' : 'auto'))
@@ -652,6 +697,9 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       const [picker, setPicker] = React.useState(null)
       const [pending, setPending] = React.useState(null)
       const panelRoot = React.useRef(null)
+      // The team snapshot the last load returned, readable from callbacks that
+      // must not depend on it (a dependency would re-arm them on every load).
+      const teamRef = React.useRef(null)
 
       /**
        * Hold DSH's Session panel out of the way while this tab is on screen.
@@ -695,6 +743,30 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       }, [bindings])
 
       const targets = React.useMemo(() => targetsOf(team), [team])
+      /**
+       * Follow the Session on screen rather than the scope the tab was opened
+       * with: on the DS Bot page one shell hosts every Bot, so switching Bots
+       * never re-opens the tab, and a frozen scope would pin the list to the
+       * Bot that was visible at open time. A Bot/room Session wins a tie (a
+       * classic Session can be retained alongside it); the scope is the last
+       * resort when nothing reports retention.
+       */
+      const sessionId = React.useMemo(() => {
+        const shown = onScreen.ids
+        if (shown.length === 1) return shown[0]
+        if (shown.length > 1) {
+          const owned = shown.find((id) => targetOfSession(targets, id))
+          if (owned) return owned
+          if (scopeSessionId && shown.includes(scopeSessionId)) return scopeSessionId
+          return shown[0]
+        }
+        return scopeSessionId || onScreen.latest
+      }, [onScreen, scopeSessionId, targets])
+      const cwdHint = React.useMemo(() => {
+        const summary = sessionId && onScreen.list?.byId ? onScreen.list.byId[sessionId] : undefined
+        const live = summary && typeof summary.cwd === 'string' ? summary.cwd : ''
+        return live || scopeCwd
+      }, [onScreen.list, sessionId, scopeCwd])
       const current = React.useMemo(() => targetOfSession(targets, sessionId), [targets, sessionId])
       const sessionUsage = useSessionUsage()
       const folderUsage = sessionUsage.rows
@@ -712,7 +784,9 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       const loadTeam = React.useCallback(async () => {
         try {
           const value = await botApi('state', {})
-          setTeam(value && typeof value === 'object' ? value : null)
+          const next = value && typeof value === 'object' ? value : null
+          teamRef.current = next
+          setTeam(next)
         } catch (error) {
           setMessage({ kind: 'error', text: `${pickDict().failed}${errorText(error)}` })
         }
@@ -722,7 +796,15 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         setLoading(true)
         try {
           const resolved = await rpc('project', { sessionId, cwd: cwdHint })
-          const next = resolved?.project ?? ''
+          let next = resolved?.project ?? ''
+          // A Bot whose Session has not run yet has no cwd, and a Host with no
+          // Session of its own answers with the last project it remembered —
+          // that remembered folder belongs to whatever Bot was open before, so
+          // the Bot's own folder wins here. A real Session cwd always wins
+          // over it, so a Bot that switched folders by hand keeps its list.
+          const owner = targetOfSession(targetsOf(teamRef.current), sessionId)
+          const remembered = resolved?.source === 'saved' || resolved?.source === 'default' || resolved?.source === 'process'
+          if (owner && owner.workDir && (!next || remembered)) next = owner.workDir
           setProject(next)
           if (next) {
             const loaded = await loadRequirements(next)
@@ -741,8 +823,17 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       }, [sessionId, cwdHint])
 
       React.useEffect(() => {
-        void loadTeam()
-        void refresh()
+        // Team first, then the list: the Bot's own folder is only known once
+        // the team is in hand, and the two must not race.
+        let cancelled = false
+        const run = async () => {
+          await loadTeam()
+          if (!cancelled) await refresh()
+        }
+        void run()
+        return () => {
+          cancelled = true
+        }
       }, [loadTeam, refresh])
 
       /* ------------------------------------------------------ target rules -- */
@@ -1302,7 +1393,20 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           el('span', { className: 'rsx-spacer' }),
           el(
             'button',
-            { type: 'button', className: 'rsx-btn', title: dict.refresh, onClick: () => { void loadTeam(); void refresh() }, disabled: loading },
+            {
+              type: 'button',
+              className: 'rsx-btn',
+              title: dict.refresh,
+              // Same order as the load effect: the list resolves against the
+              // team snapshot, so the snapshot has to land first.
+              onClick: () => {
+                void (async () => {
+                  await loadTeam()
+                  await refresh()
+                })()
+              },
+              disabled: loading,
+            },
             loading ? '…' : '⟳',
           ),
           typeof props?.onCollapse === 'function'
@@ -1423,6 +1527,12 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       }, [expanded])
 
       const useSessions = typeof props?.useSessions === 'function' ? props.useSessions : null
+      /**
+       * The Session on screen, not the freshest one: DSH keeps the displayed
+       * Session under `retainedBy.mainView`, while the Bot just left usually
+       * owns the newer `updatedAt`. Following freshness would leave the panel
+       * on the previous Bot after a switch.
+       */
       const selectLatest = (state) => {
         if (!state || !Array.isArray(state.ids)) return ''
         let best = ''
@@ -1430,6 +1540,7 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         for (const id of state.ids) {
           const summary = state.byId?.[id]
           if (!summary || summary.removed || summary.origin === 'subagent') continue
+          if ((summary.retainedBy?.mainView ?? 0) > 0) return id
           const at = Number(summary.updatedAt ?? 0)
           if (at > bestAt) {
             best = id
