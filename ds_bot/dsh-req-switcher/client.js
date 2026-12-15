@@ -917,16 +917,21 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
        */
       const memberUsageOf = (target, workdir) => {
         if (!target || target.kind !== 'room' || !workdir) return []
-        const members = (target.members ?? []).map((member) => {
+        // A group works in one folder at a time: its member readings belong
+        // only to the requirement row pointing at that folder. Members' hidden
+        // group Sessions may still sit in folders from before the group moved,
+        // so the row is chosen by the group's own folder, never each member's.
+        const groupFolder = target.workDir || onScreen.list?.byId?.[target.sessionId]?.cwd || ''
+        if (!folderContains(workdir, groupFolder)) return []
+        return (target.members ?? []).map((member) => {
           const sid = member.sessionId || ''
-          const hit = sid ? sessionUsage.pressure.get(sid) : undefined
-          const occupancy = hit && folderContains(workdir, hit.cwd) ? hit : null
+          const occupancy = sid ? sessionUsage.pressure.get(sid) ?? null : null
           let input = 0
           let output = 0
           let cacheRead = 0
           let sessions = 0
           for (const row of folderUsage) {
-            if (row.id !== sid || !folderContains(workdir, row.cwd)) continue
+            if (row.id !== sid) continue
             input += row.input
             output += row.output
             cacheRead += row.cacheRead
@@ -936,12 +941,6 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           const token = total > 0 ? { input, output, cacheRead, sessions, total } : null
           return { id: member.id, name: member.name, occupancy, token }
         })
-        // A group works in one folder at a time: its member readings belong
-        // only to the requirement row that points at that folder, never to
-        // every other requirement the panel lists.
-        const atWorkdir = folderContains(workdir, target.workDir)
-        const hasReading = members.some((member) => member.occupancy || member.token)
-        return atWorkdir || hasReading ? members : []
       }
       const workdirOf = (req) => req.workdir || defaultWorkdirOf(req)
 
