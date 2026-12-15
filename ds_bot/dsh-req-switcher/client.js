@@ -875,14 +875,18 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
        * folder. Every other row belongs to a folder the Bot is not in, so it
        * carries no reading at all.
        */
-      const occupancyFor = (target, req) => {
+      const folderContains = (folder, cwd) => {
+        if (typeof folder !== 'string' || !folder || typeof cwd !== 'string' || !cwd) return false
+        const prefix = folder.endsWith('/') ? folder : `${folder}/`
+        return cwd === folder || cwd.startsWith(prefix)
+      }
+
+      const occupancyFor = (target, workdir) => {
         if (!target || target.kind !== 'bot') return null
         const id = target.sessionId
         const hit = id ? sessionUsage.pressure.get(id) : undefined
-        if (!hit) return null
-        const path = req && typeof req.path === 'string' ? req.path : ''
-        const prefix = path.endsWith('/') ? path : `${path}/`
-        return hit.cwd === path || (path && hit.cwd.startsWith(prefix)) ? hit : null
+        if (!hit || !folderContains(workdir, hit.cwd)) return null
+        return hit
       }
 
       /** Provider tokens spent in one requirement's folder, or null when none. */
@@ -911,17 +915,18 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
        * Members that have not run yet stay listed with a dash, so the row
        * still tells who belongs to the group.
        */
-      const memberUsageOf = (target) => {
-        if (!target || target.kind !== 'room') return []
-        return (target.members ?? []).map((member) => {
+      const memberUsageOf = (target, workdir) => {
+        if (!target || target.kind !== 'room' || !workdir) return []
+        const members = (target.members ?? []).map((member) => {
           const sid = member.sessionId || ''
-          const occupancy = sid ? sessionUsage.pressure.get(sid) ?? null : null
+          const hit = sid ? sessionUsage.pressure.get(sid) : undefined
+          const occupancy = hit && folderContains(workdir, hit.cwd) ? hit : null
           let input = 0
           let output = 0
           let cacheRead = 0
           let sessions = 0
           for (const row of folderUsage) {
-            if (row.id !== sid) continue
+            if (row.id !== sid || !folderContains(workdir, row.cwd)) continue
             input += row.input
             output += row.output
             cacheRead += row.cacheRead
@@ -931,6 +936,12 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           const token = total > 0 ? { input, output, cacheRead, sessions, total } : null
           return { id: member.id, name: member.name, occupancy, token }
         })
+        // A group works in one folder at a time: its member readings belong
+        // only to the requirement row that points at that folder, never to
+        // every other requirement the panel lists.
+        const atWorkdir = folderContains(workdir, target.workDir)
+        const hasReading = members.some((member) => member.occupancy || member.token)
+        return atWorkdir || hasReading ? members : []
       }
       const workdirOf = (req) => req.workdir || defaultWorkdirOf(req)
 
@@ -1109,8 +1120,8 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         // Only a Bot has a Conversation whose context fills up; a group rolls
         // up its members' hidden group Sessions one by one, and the automatic
         // mode's unresolved target simply carries no reading.
-        const roomMembers = target && target.kind === 'room' ? memberUsageOf(target) : []
-        const occupancy = roomMembers.length ? null : occupancyFor(target, req)
+        const roomMembers = target && target.kind === 'room' ? memberUsageOf(target, workdir) : []
+        const occupancy = roomMembers.length ? null : occupancyFor(target, workdir)
         if (occupancy) {
           meta.push(
             el(
