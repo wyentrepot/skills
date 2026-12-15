@@ -918,14 +918,36 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       const memberUsageOf = (target, workdir) => {
         if (!target || target.kind !== 'room' || !workdir) return []
         // A group works in one folder at a time: its member readings belong
-        // only to the requirement row pointing at that folder. Members' hidden
-        // group Sessions may still sit in folders from before the group moved,
-        // so the row is chosen by the group's current folder, never each
-        // member's. The group on screen follows the Session the panel resolved
-        // its project from; a group picked by binding or fixed mode uses its
-        // own configured folder.
-        const groupFolder = target === current ? (project || target.workDir || '') : (target.workDir || '')
-        if (!folderContains(workdir, groupFolder)) return []
+        // only to the requirement row it is working on. A configured group
+        // folder names that row directly; a group without one works through
+        // its members' hidden Sessions, so the row is the requirement folder
+        // of the most recently updated member Session that falls under one
+        // of the listed requirements. Once the row is chosen, every member
+        // reports its own reading — members' Sessions may still sit in
+        // folders from before the group moved.
+        const reqs = snapshot && Array.isArray(snapshot.reqs) ? snapshot.reqs : []
+        const explicit = target.workDir || ''
+        let groupFolder = explicit && reqs.some((req) => folderContains(workdirOf(req), explicit)) ? explicit : ''
+        if (!groupFolder) {
+          let bestAt = -1
+          for (const member of target.members ?? []) {
+            const sid = member.sessionId || ''
+            if (!sid) continue
+            const summary = onScreen.list?.byId?.[sid]
+            const cwd = (summary && typeof summary.cwd === 'string' ? summary.cwd : '') || sessionUsage.pressure.get(sid)?.cwd || ''
+            const at = Number(summary?.updatedAt ?? 0)
+            if (!cwd || at <= bestAt) continue
+            for (const req of reqs) {
+              const wd = workdirOf(req)
+              if (wd && folderContains(wd, cwd)) {
+                bestAt = at
+                groupFolder = wd
+                break
+              }
+            }
+          }
+        }
+        if (!groupFolder || !folderContains(workdir, groupFolder)) return []
         return (target.members ?? []).map((member) => {
           const sid = member.sessionId || ''
           const occupancy = sid ? sessionUsage.pressure.get(sid) ?? null : null
