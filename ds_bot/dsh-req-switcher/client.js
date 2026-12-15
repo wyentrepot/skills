@@ -335,7 +335,10 @@ window.__ModuleLoader__.load({
   border-radius: 5px; padding: 0 5px; margin-top: 1px;
 }
 .rsx-item { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.rsx-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rsx-name {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere;
+}
 .rsx-meta {
   display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
   font-size: 11px; color: var(--dsw-alias-label-secondary);
@@ -343,7 +346,7 @@ window.__ModuleLoader__.load({
 }
 .rsx-meta > * { flex: none; }
 /* A status is a label: one line, clipped instead of pushing the numbers away. */
-.rsx-meta .rsx-status { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
+.rsx-meta .rsx-status { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; }
 .rsx-chip { border-radius: 999px; padding: 0 6px; background: var(--dsw-alias-bg-layer-2); }
 .rsx-chip-done { color: var(--dsw-alias-state-success-primary); }
 .rsx-chip-run { color: var(--dsw-alias-state-warn-primary); }
@@ -1123,7 +1126,6 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         }
         for (const member of roomMembers) {
           const pct = member.occupancy ? `${member.occupancy.percent}%` : '—'
-          const tok = member.token ? formatTokens(member.token.total) : '—'
           const title = member.occupancy
             ? `${dict.context} ${formatTokens(member.occupancy.used)} / ${formatTokens(member.occupancy.window)}（${member.occupancy.percent}%）`
             : `${dict.context} —`
@@ -1131,26 +1133,13 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
             el(
               'span',
               { key: `m:${member.id}`, className: 'rsx-chip rsx-mem', title },
-              `${member.name} ${pct}/${tok}`,
+              `${member.name} ${pct}`,
             ),
           )
         }
         const tokenUse = roomMembers.length ? null : tokenUseOf(req)
-        if (tokenUse) {
-          meta.push(
-            el(
-              'span',
-              {
-                key: 'tok',
-                className: 'rsx-chip rsx-tok',
-                title: `${dict.tokensIn} ${formatTokens(tokenUse.input)} · ${dict.tokensOut} ${formatTokens(tokenUse.output)} · ${dict.tokensCache} ${formatTokens(tokenUse.cacheRead)} · ${tokenUse.sessions} ${dict.tokensSessions}`,
-              },
-              `${formatTokens(tokenUse.total)} ${dict.tokensUnit}`,
-            ),
-          )
-        }
 
-        const hover = [req.path, `${dict.workdir}: ${workdir}`]
+        const hover = [`${req.id} ${req.title || req.name}`, req.path, `${dict.workdir}: ${workdir}`]
         if (req.todo && req.todo.total) hover.push(`${dict.progress} ${req.todo.done}/${req.todo.total}`)
         if (occupancy) {
           hover.push(`${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}（${occupancy.percent}%）`)
@@ -1164,7 +1153,9 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
             : `${dict.tokensUnit} —`
           hover.push(`${member.name}  ${ctxText} · ${tokText}`)
         }
-        if (tokenUse) hover.push(`${tokenUse.sessions} ${dict.tokensSessions}`)
+        if (tokenUse) {
+          hover.push(`${formatTokens(tokenUse.total)} ${dict.tokensUnit}（${dict.tokensIn} ${formatTokens(tokenUse.input)} · ${dict.tokensOut} ${formatTokens(tokenUse.output)} · ${dict.tokensCache} ${formatTokens(tokenUse.cacheRead)} · ${tokenUse.sessions} ${dict.tokensSessions}）`)
+        }
 
         return el(
           'div',
