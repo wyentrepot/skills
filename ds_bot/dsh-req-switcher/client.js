@@ -920,8 +920,11 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         // A group works in one folder at a time: its member readings belong
         // only to the requirement row pointing at that folder. Members' hidden
         // group Sessions may still sit in folders from before the group moved,
-        // so the row is chosen by the group's own folder, never each member's.
-        const groupFolder = target.workDir || onScreen.list?.byId?.[target.sessionId]?.cwd || ''
+        // so the row is chosen by the group's current folder, never each
+        // member's. The group on screen follows the Session the panel resolved
+        // its project from; a group picked by binding or fixed mode uses its
+        // own configured folder.
+        const groupFolder = target === current ? (project || target.workDir || '') : (target.workDir || '')
         if (!folderContains(workdir, groupFolder)) return []
         return (target.members ?? []).map((member) => {
           const sid = member.sessionId || ''
