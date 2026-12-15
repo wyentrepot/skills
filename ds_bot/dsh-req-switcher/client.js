@@ -489,9 +489,19 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
       if (!team) return []
       const bots = Array.isArray(team.bots) ? team.bots : []
       const rooms = Array.isArray(team.rooms) ? team.rooms : []
+      const botNames = new Map(bots.map((bot) => [bot.id, bot.name || bot.id]))
       return [
         ...bots.map((bot) => ({ id: bot.id, name: bot.name || bot.id, kind: 'bot', workDir: bot.workDir ?? '', sessionId: bot.sessionId, parts: bot.parts ?? [] })),
-        ...rooms.map((room) => ({ id: room.id, name: room.name || room.id, kind: 'room', workDir: room.workDir ?? '', sessionId: room.sessionId, parts: room.parts ?? [] })),
+        ...rooms.map((room) => {
+          const memberSessions = room.memberSessions && typeof room.memberSessions === 'object' ? room.memberSessions : {}
+          return {
+            id: room.id, name: room.name || room.id, kind: 'room', workDir: room.workDir ?? '',
+            sessionId: room.sessionId, parts: room.parts ?? [],
+            members: (Array.isArray(room.members) ? room.members : []).map((id) => ({
+              id, name: botNames.get(id) || id, sessionId: memberSessions[id] || '',
+            })),
+          }
+        }),
       ]
     }
 
@@ -610,7 +620,7 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           const input = (usage.uncachedInputTokens ?? 0) + cacheRead + (usage.cacheWriteTokens ?? 0)
           const output = usage.outputTokens ?? 0
           if (input + output === 0) continue
-          rows.push({ cwd, input, output, cacheRead, total: input + output, at: Number(summary?.updatedAt ?? 0) })
+          rows.push({ id, cwd, input, output, cacheRead, total: input + output, at: Number(summary?.updatedAt ?? 0) })
         }
         return { rows, pressure }
       }, [list])
@@ -891,6 +901,34 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         if (!sessions) return null
         return { input, output, cacheRead, sessions, total: input + output }
       }
+
+      /**
+       * Per-member readings for a group target: every member Bot owns one
+       * hidden group Session carrying its own context pressure and token use.
+       * Members that have not run yet stay listed with a dash, so the row
+       * still tells who belongs to the group.
+       */
+      const memberUsageOf = (target) => {
+        if (!target || target.kind !== 'room') return []
+        return (target.members ?? []).map((member) => {
+          const sid = member.sessionId || ''
+          const occupancy = sid ? sessionUsage.pressure.get(sid) ?? null : null
+          let input = 0
+          let output = 0
+          let cacheRead = 0
+          let sessions = 0
+          for (const row of folderUsage) {
+            if (row.id !== sid) continue
+            input += row.input
+            output += row.output
+            cacheRead += row.cacheRead
+            sessions += 1
+          }
+          const total = input + output
+          const token = total > 0 ? { input, output, cacheRead, sessions, total } : null
+          return { id: member.id, name: member.name, occupancy, token }
+        })
+      }
       const workdirOf = (req) => req.workdir || defaultWorkdirOf(req)
 
       /* -------------------------------------------------------- directory -- */
@@ -1065,9 +1103,11 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
           )
         }
         if (landed) meta.push(el('span', { key: 'here', className: 'rsx-ok' }, '✓'))
-        // Only a Bot has a Conversation whose context fills up; groups and the
-        // automatic mode's unresolved target simply carry no reading.
-        const occupancy = occupancyFor(target, req)
+        // Only a Bot has a Conversation whose context fills up; a group rolls
+        // up its members' hidden group Sessions one by one, and the automatic
+        // mode's unresolved target simply carries no reading.
+        const roomMembers = target && target.kind === 'room' ? memberUsageOf(target) : []
+        const occupancy = roomMembers.length ? null : occupancyFor(target, req)
         if (occupancy) {
           meta.push(
             el(
@@ -1081,7 +1121,21 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
             ),
           )
         }
-        const tokenUse = tokenUseOf(req)
+        for (const member of roomMembers) {
+          const pct = member.occupancy ? `${member.occupancy.percent}%` : '—'
+          const tok = member.token ? formatTokens(member.token.total) : '—'
+          const title = member.occupancy
+            ? `${dict.context} ${formatTokens(member.occupancy.used)} / ${formatTokens(member.occupancy.window)}（${member.occupancy.percent}%）`
+            : `${dict.context} —`
+          meta.push(
+            el(
+              'span',
+              { key: `m:${member.id}`, className: 'rsx-chip rsx-mem', title },
+              `${member.name} ${pct}/${tok}`,
+            ),
+          )
+        }
+        const tokenUse = roomMembers.length ? null : tokenUseOf(req)
         if (tokenUse) {
           meta.push(
             el(
@@ -1100,6 +1154,15 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         if (req.todo && req.todo.total) hover.push(`${dict.progress} ${req.todo.done}/${req.todo.total}`)
         if (occupancy) {
           hover.push(`${dict.context} ${formatTokens(occupancy.used)} / ${formatTokens(occupancy.window)}（${occupancy.percent}%）`)
+        }
+        for (const member of roomMembers) {
+          const ctxText = member.occupancy
+            ? `${dict.contextShort} ${formatTokens(member.occupancy.used)} / ${formatTokens(member.occupancy.window)}（${member.occupancy.percent}%）`
+            : `${dict.contextShort} —`
+          const tokText = member.token
+            ? `${formatTokens(member.token.total)} ${dict.tokensUnit}（${dict.tokensIn} ${formatTokens(member.token.input)} · ${dict.tokensOut} ${formatTokens(member.token.output)} · ${dict.tokensCache} ${formatTokens(member.token.cacheRead)}）`
+            : `${dict.tokensUnit} —`
+          hover.push(`${member.name}  ${ctxText} · ${tokText}`)
         }
         if (tokenUse) hover.push(`${tokenUse.sessions} ${dict.tokensSessions}`)
 
