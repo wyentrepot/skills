@@ -1695,59 +1695,15 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
         : ''
 
       /**
-       * The DS Bot page keeps DSH's right column out of sight (and draws no
-       * button for it), but the column still renders once it is open. So the
-       * tab calls the sidebar's own open instead of standing a second panel up:
-       * the same 需求 tab appears in DSH's right column, exactly as on the
-       * classic page. A profile without Better Sidebar falls back to the
-       * docked panel.
+       * The whale is the panel's switch and the docked panel is the one it
+       * switches: a click flips `expanded`, nothing else. Calling into DSH's
+       * right column or Better Sidebar from here opened a second, unrelated
+       * column on the DS Bot page (which has no seat for those tabs), so the
+       * panel that appeared was not the one whose state drove the pose, and a
+       * second click left it standing. The Better Sidebar tab stays registered
+       * separately for classic DSH pages.
        */
-      const summon = () => {
-        const sidebar = optional('betterSidebar')
-        const column = optional('sidebarRight')
-        const layout = optional('layout')
-        const scope = latestSessionId ? { sessionId: latestSessionId, cwd: latestCwd } : undefined
-        let opened = false
-        try {
-          column?.show?.(latestSessionId || undefined)
-        } catch {
-          /* naming the session is a convenience */
-        }
-        try {
-          if (sidebar?.openTab) {
-            sidebar.openTab({ type: ENTRY_ID, title: pickDict().title, target: 'right' }, scope)
-            opened = true
-          }
-        } catch {
-          opened = false
-        }
-        if (!opened) {
-          try {
-            if (column?.openTab) {
-              column.openTab(ENTRY_ID, {})
-              opened = true
-            }
-          } catch {
-            opened = false
-          }
-        }
-        // Opening a tab focuses it; the column itself may still sit collapsed
-        // to its rail, which is what "the tab is there but unreachable" means.
-        try {
-          if (opened && column?.isExpanded && column.isExpanded() === false) column.toggleExpanded()
-        } catch {
-          /* the column refused to expand; the tab still opened */
-        }
-        // DSH 0.3 publishes the column's geometry as `layout` rather than as
-        // part of the right-sidebar controller: opening it here is what brings
-        // the rail up on a shell whose `sidebarRight` face has no expander.
-        try {
-          layout?.openRightbar?.(false, false)
-        } catch {
-          /* a shell without the layout face keeps whatever opened above */
-        }
-        if (!opened) setExpanded(true)
-      }
+      const toggle = () => setExpanded((value) => !value)
 
       // The whale is the panel's switch: closed she peers out from the window
       // edge (wall), open she stands at the panel's left edge waving; a click
@@ -1762,7 +1718,8 @@ html.rsx-dock-open [data-conversation-content]:not([data-conversation-variant='e
             'data-pose': poseId,
             title: expanded ? dict.whaleClose : dict.whaleOpen,
             'aria-label': expanded ? dict.whaleClose : dict.whaleOpen,
-            onClick: expanded ? () => setExpanded(false) : summon,
+            'aria-expanded': expanded ? 'true' : 'false',
+            onClick: toggle,
             // Inline as well as the class: the guide capsule DSH draws for a
             // registered tab type sits in a different corner, and the mascot
             // has to stay pinned to the right edge whatever the shell CSS.
