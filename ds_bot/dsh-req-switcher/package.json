@@ -1,6 +1,6 @@
 {
   "name": "dsh-req-switcher",
-  "version": "0.5.6",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Requirement sidebar tab: list a project’s requirements and move a Bot’s working folder to the requirement on click, so one requirement is one Session.",
@@ -9,7 +9,8 @@
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./assets/*": "./assets/*"
   },
   "files": [
     "index.js",
@@ -18,7 +19,8 @@
     "locale/*.json",
     "icon.svg",
     "docs",
-    "README.md"
+    "README.md",
+    "assets"
   ],
   "dsh": {
     "bundle": {

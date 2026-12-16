@@ -3,6 +3,7 @@
 DSH 右侧栏的「需求」tab（和文件 / 变更 / 任务并排，靠 Better Sidebar 的 `ctx.betterSidebar`）。列出项目的需求，点一条先把「切哪个 Bot、切到哪个目录」摆出来让你确认，确认后把目标 Bot 的工作目录切到该需求目录，DS Bot 随即 `followFolder`，下一条消息就在这个需求里开新 part——一个需求一次会话，上下文不串。
 
 - 需求标题最多两行；第二行放状态、目标 Bot 和 `ctx NN%`（群聊时逐个列成员 Bot 的百分比）。token 用量、需求路径与交付进度都在悬停气泡里。
+- 悬浮入口（DS Bot 页右缘）是一只鲸鱼娘小图标，两个姿势对应面板开关：收起时全身扒在窗口右缘探头（`wall`），展开时站在面板左缘挥手（`wave`）；点一下切换开/合。姿势图取自 MIT 协议的 [dsh-whale-musume](https://github.com/Sutera-Diffusus/dsh-whale-musume)，见 [assets/whale/NOTICE.md](assets/whale/NOTICE.md)。
 - 目标 Bot 三档：需求自己的绑定 `⚭` → 指定模式选的 Bot → 自动模式跟随当前会话。
 - 点需求先弹确认卡（目标 Bot / 新工作目录），确认才切；已在目标目录时不弹，直接提示未做改动。
 - DSH 自带的会话面板（「环境」那张浮层）在 DS Bot 页没有自己的开关，会一直停靠在右缘压住需求栏；需求 tab 有像素在屏幕上时它自动让位，切走即回来。
@@ -35,7 +36,7 @@ dsh plugin --profile web add file:./dsh-req-switcher-0.4.1.tgz
 | 依赖 | 必需 | 缺了会怎样 |
 |---|---|---|
 | DSH ≥ 0.2.2-rc.3 < 0.3.0（`engines.dsh`） | 必需 | 插件不加载。宿主半只用 DSH 的 `sessions` / `workingDirectory` 服务，客户端半只用 `slots` / `locale` / `sessions`。 |
-| `dsh-better-sidebar`（`ctx.betterSidebar.registerTab`） | 可选 | 没有它就没有右栏「需求」tab，只剩贴右边那条竖标签打开的自建面板，功能不减。 |
+| `dsh-better-sidebar`（`ctx.betterSidebar.registerTab`） | 可选 | 没有它就没有右栏「需求」tab，只剩贴着右缘的鲸鱼娘入口打开的自建面板，功能不减。 |
 | DS Bot（同源 `POST api/bot` 的 `state` / `update-bot`） | 切目录必需 | 团队数据读不到时清单照常浏览，只是不能切 Bot 工作目录，点一条会提示没有可切目标。 |
 | req-mgmt 目录约定（`reqs/NNNN-slug/` + `REQS-INDEX.md`） | 必需 | 认不出 `NNNN-` 开头的目录/文件就没有条目可列。工作目录本身落在某条需求目录里时，清单从上一级读。 |
 
